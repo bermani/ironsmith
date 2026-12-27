@@ -27,7 +27,7 @@ struct ExtremumSplit<'a> {
 
 fn extremum_direction(word: &str) -> Option<ExtremumDirection> {
     match word {
-        "greatest" => Some(ExtremumDirection::Greatest),
+        "greatest" | "highest" => Some(ExtremumDirection::Greatest),
         "least" | "lowest" => Some(ExtremumDirection::Least),
         _ => None,
     }

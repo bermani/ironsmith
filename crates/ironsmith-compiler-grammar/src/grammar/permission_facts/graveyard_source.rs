@@ -15,6 +15,9 @@ use super::super::{leaf, primitives};
 const ONCE_EACH_TURN_GRAVEYARD_CAST_PREFIX: &[&str] = &[
     "once", "during", "each", "of", "your", "turns", "you", "may", "cast",
 ];
+const DURING_EACH_YOUR_TURNS_GRAVEYARD_CAST_PREFIX: &[&str] = &[
+    "during", "each", "of", "your", "turns", "you", "may", "cast",
+];
 const GRAVEYARD_CAST_ADDITIONAL_COST_SUFFIX: &[&str] =
     &["in", "addition", "to", "paying", "its", "other", "costs"];
 const GRAVEYARD_CAST_EXILE_AFTER_RESOLUTION_SUFFIX: &[&str] = &[
@@ -132,8 +135,22 @@ pub fn parse_once_each_turn_graveyard_cast_tokens(
 fn parse_once_each_turn_graveyard_cast_lexed<'a>(
     input: &mut LexStream<'a>,
 ) -> WResult<OnceEachTurnGraveyardCastFact<'a>> {
-    semantic_phrase(ONCE_EACH_TURN_GRAVEYARD_CAST_PREFIX).parse_next(input)?;
+    let implicit_once = alt((
+        semantic_phrase(ONCE_EACH_TURN_GRAVEYARD_CAST_PREFIX).value(false),
+        semantic_phrase(DURING_EACH_YOUR_TURNS_GRAVEYARD_CAST_PREFIX).value(true),
+    ))
+    .parse_next(input)?;
     let subject_tokens = take_until_semantic_phrase(input, &["from"])?;
+    if implicit_once
+        && !matches!(
+            subject_tokens.first().map(|token| token.parser_text()),
+            Some("a" | "an")
+        )
+    {
+        return Err(winnow::error::ErrMode::Backtrack(
+            winnow::error::ContextError::new(),
+        ));
+    }
     semantic_kw("from").parse_next(input)?;
     semantic_phrase(&["your", "graveyard"]).parse_next(input)?;
 

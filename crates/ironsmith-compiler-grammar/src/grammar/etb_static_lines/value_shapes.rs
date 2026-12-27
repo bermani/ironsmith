@@ -420,7 +420,8 @@ fn parse_where_x_aggregate_filter_lexed<'a>(
     opt(primitives::kw("the")).parse_next(input)?;
     let aggregate = alt((
         primitives::kw("total").value(EtbAggregateKind::Total),
-        primitives::kw("greatest").value(EtbAggregateKind::Greatest),
+        alt((primitives::kw("greatest"), primitives::kw("highest")))
+            .value(EtbAggregateKind::Greatest),
     ))
     .parse_next(input)?;
     let value_kind = alt((

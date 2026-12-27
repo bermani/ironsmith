@@ -4,7 +4,7 @@ pub fn parse_aggregate_prefix(words: &[&str]) -> Option<AggregatePrefix> {
     let mut index = usize::from(permission_shapes::prefix_words(words, &["the"]));
     let aggregate = match words.get(index).copied()? {
         "total" => AggregateKind::Total,
-        "greatest" => AggregateKind::Greatest,
+        "greatest" | "highest" => AggregateKind::Greatest,
         _ => return None,
     };
     index += 1;

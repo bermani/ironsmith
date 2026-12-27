@@ -205,6 +205,11 @@ pub(crate) fn fixed_restriction(words: &[&str]) -> Option<(Restriction, &'static
             "Cast this spell only during combat on an opponent's turn.",
         ),
         (
+            &["during", "an", "opponents", "turn", "and", "only", "during", "combat"],
+            Restriction::during_combat_on_opponents_turn,
+            "Cast this spell only during an opponent's turn and only during combat.",
+        ),
+        (
             &["before", "attackers", "are", "declared"],
             Restriction::before_attackers_are_declared,
             "Cast this spell only before attackers are declared.",

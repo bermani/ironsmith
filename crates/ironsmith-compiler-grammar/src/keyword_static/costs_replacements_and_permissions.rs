@@ -6865,17 +6865,20 @@ fn parse_turn_player_source_exiled_play_line(
     let words = joined.split(' ').collect::<Vec<_>>();
     const HEAD: &[&str] = &[
         "during", "each", "players", "turn", "that", "player", "may", "play", "a", "land", "or",
-        "cast", "a", "spell", "from", "among", "cards", "exiled", "with", "this",
+        "cast", "a", "spell", "from", "among", "cards", "exiled", "with",
     ];
     const RIDER: &[&str] = &[
         "and", "they", "may", "spend", "mana", "as", "though", "it", "were", "mana", "of", "any",
         "color", "to", "cast", "that", "spell", "when", "they", "do", "exile", "the", "top",
         "card", "of", "their", "library",
     ];
-    let Some([noun, rider @ ..]) = words.strip_prefix(HEAD) else {
+    let Some(tail) = words.strip_prefix(HEAD) else {
         return Ok(None);
     };
-    if rider != RIDER {
+    let Some(source_words) = tail.strip_suffix(RIDER) else {
+        return Ok(None);
+    };
+    if source_words.is_empty() || source_words.len() > 8 {
         return Ok(None);
     }
     // The reflexive instruction's controller is the player who used the
@@ -6909,11 +6912,9 @@ fn parse_turn_player_source_exiled_play_line(
     spec.filtered_zone_surface = chars
         .next()
         .map(|first| format!("{}{}", first.to_uppercase(), chars.as_str()));
-    // Every word was matched exactly above; "this <noun>" names the source
-    // whose exiled cards the permission reads.
-    if crate::util::is_source_reference_words(&["this", *noun]) {
-        crate::word_claims::claim_tokens(tokens);
-    }
+    // Every word was matched exactly above; the source reference names the
+    // card whose exiled cards the permission reads.
+    crate::word_claims::claim_tokens(tokens);
     Ok(Some(spec))
 }
 

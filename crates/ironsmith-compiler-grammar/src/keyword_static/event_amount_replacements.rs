@@ -499,11 +499,28 @@ pub fn parse_damage_removes_all_counters_line(
     let body_words = body_positions.iter().map(|(_, word)| *word).collect::<Vec<_>>();
     const HEAD: &[&str] = &["if", "damage", "dealt", "to"];
     const MIDDLE: &[&str] = &["would", "result", "in", "all"];
-    const TAIL: &[&str] = &[
-        "counters", "on", "it", "being", "removed", "instead", "all", "but", "one", "of",
-        "those", "counters", "are", "removed",
+    const TAILS: &[&[&str]] = &[
+        &[
+            "counters", "on", "it", "being", "removed", "instead", "all", "but", "one", "of",
+            "those", "counters", "are", "removed",
+        ],
+        &[
+            "counters", "being", "removed", "instead", "remove", "all", "but", "one", "of",
+            "those", "counters", "instead",
+        ],
+        &[
+            "counters", "on", "it", "being", "removed", "instead", "remove", "all", "but", "one",
+            "of", "those", "counters", "instead",
+        ],
     ];
-    if !body_words.starts_with(HEAD) || !body_words.ends_with(TAIL) {
+    let Some(tail_len) = TAILS
+        .iter()
+        .find(|tail| body_words.ends_with(tail))
+        .map(|tail| tail.len())
+    else {
+        return Ok(None);
+    };
+    if !body_words.starts_with(HEAD) {
         return Ok(None);
     }
     let Some(middle) = body_words
@@ -513,7 +530,7 @@ pub fn parse_damage_removes_all_counters_line(
         return Ok(None);
     };
     let counter_index = middle + MIDDLE.len();
-    if counter_index + TAIL.len() + 1 != body_words.len() {
+    if counter_index + tail_len + 1 != body_words.len() {
         return Ok(None);
     }
     let counter_type = match body_words[counter_index] {

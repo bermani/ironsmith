@@ -343,6 +343,12 @@ fn parse_copy_conditional_counters_exception_lexed<'a>(
         .parse_next(input)?
         .is_some()
         {
+            opt(alt((
+                primitives::phrase(&["if", "that", "permanent", "is", "legendary"]),
+                primitives::phrase(&["if", "that", "creature", "is", "legendary"]),
+                primitives::phrase(&["if", "the", "copied", "permanent", "is", "legendary"]),
+            )))
+            .parse_next(input)?;
             remove_legendary = true;
         } else {
             return Err(primitives::backtrack_err(
