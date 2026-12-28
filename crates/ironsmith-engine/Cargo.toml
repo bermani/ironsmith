@@ -39,6 +39,10 @@ name = "board_entry"
 harness = false
 
 [[bench]]
+name = "multiplayer_hotpaths"
+harness = false
+
+[[bench]]
 name = "scale"
 harness = false
 required-features = ["bench-support"]
