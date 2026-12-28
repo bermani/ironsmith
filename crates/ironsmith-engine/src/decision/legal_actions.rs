@@ -2065,9 +2065,16 @@ pub(crate) fn collect_non_battlefield_source_ids(
     // library can be activated there.
     if let Some(owner) = game.player(player) {
         // `permission` is None everywhere unless some static grants it.
-        let may_permit = std::cell::OnceCell::new();
-        let may_permit = || *may_permit.get_or_init(|| {
-            crate::activation_zone_permissions::any_permission_source(&DerivedGameView::new(game), game)
+        let perm_view_cell = std::cell::OnceCell::new();
+        let may_permit_cell = std::cell::OnceCell::new();
+        let get_perm_view = || perm_view_cell.get_or_init(|| DerivedGameView::new(game));
+        let may_permit = || *may_permit_cell.get_or_init(|| {
+            if DerivedGameView::settled_ability_scan_summary(game)
+                .is_some_and(|s| !s.off_board_activation)
+            {
+                return false;
+            }
+            crate::activation_zone_permissions::any_permission_source(get_perm_view(), game)
         });
         non_battlefield_ids.extend(owner.library.iter().copied().filter(|id| {
             game.object(*id).is_some_and(|obj| {
@@ -2075,7 +2082,7 @@ pub(crate) fn collect_non_battlefield_source_ids(
                     matches!(ability.kind, crate::ability::AbilityKind::Activated(_))
                         && (ability.functions_in(&Zone::Library)
                             || (may_permit()
-                                && crate::activation_zone_permissions::permission(game,*id,index).is_some()))
+                                && crate::activation_zone_permissions::permission_with_view(game, get_perm_view(), *id, index).is_some()))
                 })
             })
         }));
@@ -2144,7 +2151,7 @@ fn add_non_battlefield_ability_actions(
                 };
                 if !ability.functions_in(&obj.zone)
                     && (!view.may_have_zone_activation_permissions()
-                        || crate::activation_zone_permissions::permission(game, source_id, ability_index).is_none()) {
+                        || crate::activation_zone_permissions::permission_with_view(game, view, source_id, ability_index).is_none()) {
                     continue;
                 }
                 let crate::ability::AbilityKind::Activated(activated) = &ability.kind else {
@@ -3719,7 +3726,7 @@ pub(crate) fn can_activate_ability_with_restrictions_with_view(
     perf_ctx: Option<&BattlefieldAbilityContext>,
     source_facts: Option<&ActivationSourceFacts>,
 ) -> bool {
-    let prepared = crate::activation_zone_permissions::prepare(game, source, ability_index, activated);
+    let prepared = crate::activation_zone_permissions::prepare_with_view(game, view, source, ability_index, activated);
     let activated = prepared.as_ref().unwrap_or(activated);
     let total_started_at = PerfTimer::start();
     let Some(controller) = activation_precheck_with_view(

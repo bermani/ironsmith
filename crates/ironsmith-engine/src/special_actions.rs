@@ -3475,7 +3475,7 @@ pub(crate) fn can_activate_mana_ability_check_for_payment_with_view(
     perf_ctx: Option<&crate::decision::BattlefieldAbilityContext>,
     payment: Option<&crate::mana_payment::ManaPaymentRequest>,
 ) -> Result<(), ActionError> {
-    let prepared = crate::activation_zone_permissions::prepare_occurrence(game, permanent_id, ability_index, ability);
+    let prepared = crate::activation_zone_permissions::prepare_occurrence_with_view(game, view, permanent_id, ability_index, ability);
     let ability = prepared.as_ref().unwrap_or(ability);
     let object = game
         .object(permanent_id)
@@ -3738,11 +3738,12 @@ pub(crate) fn prepare_mana_activation_cost(
     activated: &crate::ability::ActivatedAbility,
     decision_maker: &mut dyn DecisionMaker,
 ) -> Result<Option<(crate::cost::TotalCost, Option<u32>)>, ActionError> {
-    let prepared = crate::activation_zone_permissions::prepare(game, source, ability_index, activated);
+    let view = crate::derived_view::DerivedGameView::new(game);
+    let prepared = crate::activation_zone_permissions::prepare_with_view(game, &view, source, ability_index, activated);
     let activated = prepared.as_ref().unwrap_or(activated);
     let mut facts = crate::decision::ActivationCostAbility::of(game, player, source, activated);
     facts.ability_index = Some(ability_index);
-    let mut original = crate::activation_cost_alternatives::unpriced_cost(game, source, &facts, &activated.mana_cost, &crate::derived_view::DerivedGameView::new(game));
+    let mut original = crate::activation_cost_alternatives::unpriced_cost(game, source, &facts, &activated.mana_cost, &view);
     while let Some(branches) = original.as_one_of() {
         let priced: Vec<_> = branches
             .iter()

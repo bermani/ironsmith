@@ -304,6 +304,7 @@ fn certain_activation_mana(costs: &[crate::costs::Cost]) -> usize {
         .map(|pip| match pip.as_slice() {
             [ManaSymbol::Generic(amount)] => usize::from(*amount),
             [symbol] if symbol_mask(*symbol).is_some() => 1,
+            _ if !pip.is_empty() && pip.iter().all(|s| symbol_mask(*s).is_some()) => 1,
             _ => 0,
         })
         .sum()

@@ -241,18 +241,33 @@ thread_local! {
 /// revisions, turn position, every player's pools, the battlefield with its
 /// tapped flags, and the stack. Equal fingerprints mean the plan's world is
 /// unchanged.
+struct HashFmt<'a, H>(&'a mut H);
+
+impl<H: std::hash::Hasher> std::fmt::Write for HashFmt<'_, H> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
 pub(crate) fn payment_world_fingerprint(game: &GameState) -> u64 {
+    use std::fmt::Write as _;
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     game.mutation_revision_for_fingerprint().hash(&mut hasher);
     game.effect_store.continuous_effects.revision().hash(&mut hasher);
     game.continuous_context_revision().hash(&mut hasher);
     game.turn.turn_number.hash(&mut hasher);
-    format!("{:?}{:?}", game.turn.phase, game.turn.step).hash(&mut hasher);
+    std::mem::discriminant(&game.turn.phase).hash(&mut hasher);
+    std::mem::discriminant(&game.turn.step).hash(&mut hasher);
     for player in game.players.iter() {
         player.id.hash(&mut hasher);
         player.life.hash(&mut hasher);
-        format!("{:?}{:?}", player.mana_pool, player.restricted_mana).hash(&mut hasher);
+        if player.mana_pool.total() == 0 && player.restricted_mana.is_empty() {
+            0_u8.hash(&mut hasher);
+        } else {
+            let _ = write!(HashFmt(&mut hasher), "{:?}{:?}", player.mana_pool, player.restricted_mana);
+        }
         player.hand.len().hash(&mut hasher);
     }
     for &id in game.battlefield.iter() {
@@ -1409,7 +1424,7 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
     // A tap cost alone does not prove independence: the activation may also
     // untap another source, change an ability, or expose a new resource. Only
     // veto costs when every currently legal activation has an exact projection.
-    let analysis = super::sources::ManaSourceAnalysis::new(game);
+    let analysis = super::sources::ManaSourceAnalysis::with_view(game, view);
     if collect_projected_choices(game, request, false, &analysis, |_, projection| projection.is_none())
         .into_iter()
         .any(|unknown| unknown)
@@ -3037,10 +3052,32 @@ pub(super) fn prepare_owned_activation(
     // Analytic plans may select several sources from one initial inventory.
     // Recheck each activation in sequence: earlier costs can change whether
     // the next source is legal, even when its projected output is fixed.
+    let view = DerivedGameView::new(&staged);
     {
-        let view = DerivedGameView::new(&staged);
         let abilities = view.abilities_rc(choice.source)?;
         let ability = abilities.get(choice.ability_index)?;
+        // Pool-only fast reject: avoid executing tap/dirty/rollback on
+        // mana-cost mana abilities (Signets, Filter lands) when the pool
+        // cannot pay their mana cost.
+        if let crate::ability::AbilityKind::Activated(activated) = &ability.kind
+            && let Some(mc) = activated.mana_cost.mana_cost()
+            && !mc.is_empty()
+            && !mc.has_x()
+            && !mc.has_waterbend_obligation()
+            && activated
+                .mana_cost
+                .as_all()
+                .is_some_and(|cs| cs.iter().all(|c| c.requires_tap() || c.is_mana_cost()))
+            && !staged.can_pay_mana_cost_with_reason(
+                request.payer,
+                Some(choice.source),
+                mc,
+                0,
+                activated.payment_reason(&staged, choice.source, request.payer),
+            )
+        {
+            return None;
+        }
         crate::special_actions::can_activate_mana_ability_check_for_payment_with_view(
             &staged,
             request.payer,
@@ -3062,7 +3099,7 @@ pub(super) fn prepare_owned_activation(
     // parent's continuous state is still correct for the staged state.
     let merge_safe =
         !super::sources::has_live_activation_alternatives(&staged,Some(choice.source))
-            && !super::sources::has_potential_mana_triggers(&staged, &DerivedGameView::new(&staged))
+            && !super::sources::has_potential_mana_triggers(&staged, &view)
             && !super::sources::has_mana_modifying_replacements(&staged)
             && crate::game_loop::mana_ability_is_undo_safe(
                 &staged,
@@ -3076,7 +3113,7 @@ pub(super) fn prepare_owned_activation(
     // projection proves that narrower mutation footprint independently.
     let retainable = staged.continuous_state_is_clean()
         && (merge_safe
-            || super::sources::ManaSourceAnalysis::new(&staged)
+            || super::sources::ManaSourceAnalysis::with_view(&staged, view)
                 .project(&choice)
                 .is_some());
     let mut fallback_decision_maker = SelectFirstDecisionMaker;
@@ -5090,7 +5127,8 @@ fn request_hash(request: &ManaPaymentRequest) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     request.payer.hash(&mut hasher);
     request.source.hash(&mut hasher);
-    format!("{:?}", request.reason).hash(&mut hasher);
+    use std::fmt::Write as _;
+    let _ = write!(HashFmt(&mut hasher), "{:?}", request.reason);
     request.cost.pips().hash(&mut hasher);
     if !request.cost.spending_restrictions().is_empty() {
         "consumer mana spending constraints".hash(&mut hasher);
@@ -5127,7 +5165,7 @@ fn request_hash(request: &ManaPaymentRequest) -> u64 {
     request.reserved_permanent_sources.hash(&mut hasher);
     request.allow_life_payment.hash(&mut hasher);
     request.life_payments.hash(&mut hasher);
-    format!("{:?}", request.spend_policy).hash(&mut hasher);
+    let _ = write!(HashFmt(&mut hasher), "{:?}", request.spend_policy);
     request.preferences.required_sources.hash(&mut hasher);
     request.preferences.required_activations.hash(&mut hasher);
     request.preferences.required_alternatives.hash(&mut hasher);
@@ -5154,9 +5192,10 @@ fn plan_hash(
         step.replacement_witnesses.hash(&mut hasher);
         step.production_witnesses.hash(&mut hasher);
     }
+    use std::fmt::Write as _;
     for allocation in allocations {
         allocation.pip.hash(&mut hasher);
-        format!("{:?}", allocation.payment).hash(&mut hasher);
+        let _ = write!(HashFmt(&mut hasher), "{:?}", allocation.payment);
     }
     payment_cost.pips().hash(&mut hasher);
     if !payment_cost.spending_restrictions().is_empty() {
@@ -5318,15 +5357,7 @@ fn complete_search_state_key(game: &GameState, request: &ManaPaymentRequest, pat
     let mut hasher = DefaultHasher::new();
     constrained_search_state_key(game, request, path).hash(&mut hasher);
     for player in game.players.iter() {
-        let mut bare = player.clone();
-        // The payer's mana is in the key above, order-independently; any
-        // other pool only changes through a credit the order cannot alter.
-        if bare.id == request.payer {
-            bare.mana_pool = ManaPool::new();
-            bare.restricted_mana.clear();
-            bare.mana_source_provenance.clear();
-        }
-        order_free_debug_digest(&bare).hash(&mut hasher);
+        player.structural_digest(player.id != request.payer, &mut hasher);
     }
     let mut objects = 0u64;
     for (id, object) in game.objects_map().iter() {
@@ -5337,7 +5368,7 @@ fn complete_search_state_key(game: &GameState, request: &ManaPaymentRequest, pat
     }
     objects.hash(&mut hasher);
     game.objects_map().len().hash(&mut hasher);
-    game.battlefield_flags_digest(|flags| order_free_debug_digest(&flags)).hash(&mut hasher);
+    game.battlefield_flags_structural_digest().hash(&mut hasher);
     let history = &game.turn_store.turn_history;
     let mut activated = 0u64;
     for entry in history.activated_abilities_this_turn.iter() {
@@ -5346,7 +5377,7 @@ fn complete_search_state_key(game: &GameState, request: &ManaPaymentRequest, pat
         activated = activated.wrapping_add(entry_hasher.finish());
     }
     activated.hash(&mut hasher);
-    order_free_debug_digest(&history.turn_counters).hash(&mut hasher);
+    history.turn_counters.structural_digest().hash(&mut hasher);
     game.stack.len().hash(&mut hasher);
     let effects = &game.effect_store;
     effects.continuous_effects.revision().hash(&mut hasher);
@@ -9705,4 +9736,58 @@ fn preview_counter_allocations(game: &GameState, request: &ManaPaymentRequest, a
         }
     }
     true
+}
+
+#[cfg(test)]
+mod prep_pool_reject_tests {
+    use super::*;
+    use crate::cards::CardDefinitionBuilder;
+    use crate::ids::{CardId, PlayerId};
+    use crate::mana::{ManaCost, ManaSymbol};
+    use crate::zone::Zone;
+
+    #[test]
+    fn prep_pool_reject_skips_signet_when_pool_cannot_pay() {
+        let mut game = GameState::new(vec!["Alice".into(), "Bob".into()], 20);
+        let alice = PlayerId::from_index(0);
+        let signet_def = CardDefinitionBuilder::new(CardId::new(), "Test Signet")
+            .card_types(vec![crate::types::CardType::Artifact])
+            .with_ability(crate::ability::Ability::mana(
+                crate::cost::TotalCost::from_costs(vec![
+                    crate::costs::Cost::mana(ManaCost::from_pips(vec![vec![ManaSymbol::Generic(1)]])),
+                    crate::costs::Cost::tap(),
+                ]),
+                vec![ManaSymbol::White, ManaSymbol::Blue],
+            ))
+            .build();
+        let signet = game.create_object_from_definition(&signet_def, alice, Zone::Battlefield);
+        game.refresh_continuous_state().unwrap();
+
+        let request = ManaPaymentRequest::new(
+            alice,
+            signet,
+            crate::costs::PaymentReason::Effect,
+            ManaCost::from_pips(vec![vec![ManaSymbol::White], vec![ManaSymbol::Blue]]),
+        );
+        let choice = ActivationChoice {
+            replacement_witnesses: None,
+            stored_color_choices: Vec::new(),
+            source: signet,
+            ability_index: 0,
+            color_restriction: None,
+            flexibility: 0,
+        };
+
+        assert!(
+            prepare_owned_activation(game.clone(), &request, choice.clone()).is_none(),
+            "empty mana pool must reject Signet activation in prepare_owned_activation"
+        );
+
+        game.player_mut(alice).unwrap().mana_pool.add(ManaSymbol::Colorless, 1);
+        let (_, prepared_game, _) = prepare_owned_activation(game, &request, choice)
+            .expect("pool with {1} should allow Signet activation");
+        let pool = &prepared_game.player(alice).unwrap().mana_pool;
+        assert_eq!(pool.white, 1);
+        assert_eq!(pool.blue, 1);
+    }
 }
