@@ -61,7 +61,7 @@ pub(crate) fn generate_replacement_effect_groups(
     // Validate discovery before allowing the shared layer cache to serve any
     // object. Every zone remains in scope, including hidden-zone replacements.
     let continuous = game.try_all_continuous_effects_arc()?;
-    let object_ids = game.replacement_source_ids(&continuous);
+    let object_ids = game.active_replacement_source_ids(&continuous);
     // A source whose characteristics the effect-free baseline still serves
     // unchanged generates what it generated last time (see
     // `GameState::effect_free_view`); only the others are calculated.
@@ -98,33 +98,32 @@ pub(crate) fn generate_replacement_effect_groups(
     // without a second hash table indexed by object id.
     let mut sources = Vec::new();
     let mut asked = Vec::new();
-    for &id in object_ids.iter() {
-        let Some(object) = game.object(id) else { continue };
-        let reused = view.as_ref().and_then(|view| {
-            if !source_output_is_indexable(object) || game.is_phased_out(id) || !view.covers(object) {
-                return None;
-            }
-            let entry = {
-                let indexes = game.source_indexes().borrow();
+    {
+        let indexes = game.source_indexes().borrow();
+        for &id in object_ids.iter() {
+            let Some(object) = game.object(id) else { continue };
+            let reused = view.as_ref().and_then(|view| {
+                if !source_output_is_indexable(object) || game.is_phased_out(id) || !view.covers(object) {
+                    return None;
+                }
                 let entry = indexes.replacements.get(&id)?;
                 if entry.output.self_contained
                     && changed.as_ref().is_some_and(|ids| ids.binary_search(&id).is_err())
                 {
                     return Some(entry.output.effects.clone());
                 }
-                entry.clone()
-            };
-            let chars = view.characteristics(id)?;
-            entry.is_for(&chars).then(|| entry.output.effects.clone())
-        });
-        // As on a fresh calculation, empty outputs register no effects
-        // and take no positions in the published tail.
-        match &reused {
-            Some(effects) if effects.is_empty() => continue,
-            None => asked.push(id),
-            _ => {}
+                let chars = view.characteristics(id)?;
+                entry.is_for(&chars).then(|| entry.output.effects.clone())
+            });
+            // As on a fresh calculation, empty outputs register no effects
+            // and take no positions in the published tail.
+            match &reused {
+                Some(effects) if effects.is_empty() => continue,
+                None => asked.push(id),
+                _ => {}
+            }
+            sources.push((id, reused));
         }
-        sources.push((id, reused));
     }
     let mut characteristics = game.checked_replacement_characteristics(&asked)?.into_iter();
 

@@ -3469,6 +3469,11 @@ thread_local! {
     /// shared allocation as `OBJECT_TEXT_BOX_CHARACTERISTICS`.
     static OBJECT_PRINTED_STATIC: std::cell::RefCell<FxMap<usize, (std::sync::Weak<Object>, bool)>> =
         std::cell::RefCell::new(FxMap::default());
+    /// Whether an object's printed ability list holds a static ability that
+    /// can generate a replacement effect (or an intrinsic stack-exit rider /
+    /// optional text plan ability), by shared allocation.
+    static OBJECT_PRINTED_REPLACEMENT: std::cell::RefCell<FxMap<usize, (std::sync::Weak<Object>, bool)>> =
+        std::cell::RefCell::new(FxMap::default());
 }
 
 /// Whether the ability list an untouched card has (`unmodified_ability_occurrences`)
@@ -3481,6 +3486,64 @@ fn printed_abilities_include_static(object: &Object) -> bool {
             && (ability.functions_in(&object.zone)
                 || optional_text_fragments::is_plan_ability(ability))
     })
+}
+
+fn printed_abilities_include_replacement(object: &Object) -> bool {
+    unmodified_ability_occurrences(object, 0).iter().any(|ability| match &ability.kind {
+        AbilityKind::Static(sa) => {
+            (ability.functions_in(&object.zone)
+                || optional_text_fragments::is_plan_ability(ability))
+                && (optional_text_fragments::is_plan_ability(ability)
+                    || crate::game_state::GameState::static_ability_can_replace(
+                        sa,
+                        object.id,
+                        object.initial_controller,
+                    ))
+        }
+        _ => false,
+    })
+}
+
+pub(crate) fn shared_printed_abilities_include_replacement(
+    object: &Object,
+    game: &crate::game_state::GameState,
+) -> bool {
+    if object.temporary_static_ability_grants.is_empty()
+        && object.aura_attach_filter.is_none()
+        && object.split_combined_active().is_none()
+        && !object.subtypes.contains(&Subtype::Saga)
+        && !object.card_types.contains(&CardType::Planeswalker)
+        && !object.card_types.contains(&CardType::Battle)
+        && !object
+            .abilities
+            .iter()
+            .any(|ability| matches!(ability.kind, AbilityKind::Static(_)))
+    {
+        return false;
+    }
+    let address = object as *const Object;
+    let held = OBJECT_PRINTED_REPLACEMENT.with(|memo| {
+        memo.borrow()
+            .get(&(address as usize))
+            .filter(|(handle, _)| std::ptr::eq(handle.as_ptr(), address))
+            .map(|(_, answer)| *answer)
+    });
+    if let Some(answer) = held {
+        return answer;
+    }
+    let answer = printed_abilities_include_replacement(object);
+    if let Some(shared) = game.objects_map().get(&object.id)
+        && std::ptr::eq(Arc::as_ptr(shared), address)
+    {
+        OBJECT_PRINTED_REPLACEMENT.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if memo.len() >= OBJECT_TEXT_BOX_MEMO_LIMIT {
+                memo.clear();
+            }
+            memo.insert(address as usize, (Arc::downgrade(shared), answer));
+        });
+    }
+    answer
 }
 
 pub(crate) fn shared_printed_abilities_include_static(

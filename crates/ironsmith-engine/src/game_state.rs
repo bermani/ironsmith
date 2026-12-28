@@ -2376,6 +2376,13 @@ impl SummaryCounts {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SourceIndexSlot {
+    Layer,
+    Replacement,
+    ActiveReplacement,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct SourceIndexes {
     /// Deterministically ordered objects that may require a layer check in
@@ -2383,6 +2390,10 @@ pub(crate) struct SourceIndexes {
     layer_sources: Option<(crate::incremental::ChangeCursor, Arc<Vec<ObjectId>>)>,
     /// Subset of layer sources whose own text can register replacements.
     replacement_sources: Option<(crate::incremental::ChangeCursor, Arc<Vec<ObjectId>>)>,
+    /// Tight subset of replacement sources whose own text can actually generate
+    /// replacement effects (excludes non-replacement keywords, anthems, and
+    /// ordinary `+1/+1` counters).
+    active_replacement_sources: Option<(crate::incremental::ChangeCursor, Arc<Vec<ObjectId>>)>,
     /// Each object's `ObjectStaticSummary`, for the object allocation it was
     /// computed from (`Arc::make_mut` gives a changed object a new one).
     /// While `board_summary` is set, holds exactly the objects it counts,
@@ -2400,6 +2411,14 @@ pub(crate) struct SourceIndexes {
     /// The replacement manager's `static_publication` token when this index
     /// last published, so `replacements` describes what that manager holds.
     pub(crate) replacement_publication: Option<Arc<()>>,
+    /// Stamp `(changes, continuous_rev, context_rev, turn)` of last clean
+    /// `update_replacement_effects` publication.
+    pub(crate) replacement_pub_stamp: Option<(crate::incremental::ChangeCursor, u64, u64, u32)>,
+    /// `DirtyStateKey` of last `update_cant_effects` publication when
+    /// `restriction_effects`, `mana_spend_effects`, and `damage_persists` were empty.
+    pub(crate) cant_pub_stamp: Option<DirtyStateKey>,
+    /// Weak handle to the exact `CantEffectTracker` allocation populated at `cant_pub_stamp`.
+    pub(crate) cant_publication: Option<std::sync::Weak<CantEffectTracker>>,
 }
 
 /// One source's indexed replacement output.
@@ -2778,6 +2797,34 @@ fn triggered_ability_resolution_turn_counter_name(
 }
 
 impl TurnCounterTracker {
+    pub(crate) fn structural_digest(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash as _, Hasher as _};
+        let mut h = DefaultHasher::new();
+        if let Some(events) = &self.events {
+            let mut acc = 0u64;
+            for (kind, count) in events.iter() {
+                let mut eh = DefaultHasher::new();
+                kind.hash(&mut eh);
+                count.hash(&mut eh);
+                acc = acc.wrapping_add(eh.finish());
+            }
+            events.len().hash(&mut h);
+            acc.hash(&mut h);
+        }
+        if !self.counters.is_empty() {
+            let mut acc = 0u64;
+            for (key, val) in self.counters.iter() {
+                let mut kh = DefaultHasher::new();
+                key.hash(&mut kh);
+                val.hash(&mut kh);
+                acc = acc.wrapping_add(kh.finish());
+            }
+            self.counters.len().hash(&mut h);
+            acc.hash(&mut h);
+        }
+        h.finish()
+    }
     pub fn increment(&mut self, key: TurnCounterKey) {
         if let TurnCounterKey::EventKind(kind) = key {
             self.increment_event_kind(kind);
@@ -8761,13 +8808,16 @@ impl GameState {
             } if std::iter::once(restriction)
                 .chain(additional_restrictions)
                 .all(|restriction| {
-                    matches!(
-                        restriction,
+                    match restriction {
                         crate::effect::Restriction::AdditionalLandPlays(_, _)
-                            | crate::effect::Restriction::NoMaximumHandSize(_)
-                            | crate::effect::Restriction::ReduceMaximumHandSize(_, _)
-                            | crate::effect::Restriction::PreventDamage
-                    )
+                        | crate::effect::Restriction::NoMaximumHandSize(_)
+                        | crate::effect::Restriction::ReduceMaximumHandSize(_, _)
+                        | crate::effect::Restriction::PreventDamage => true,
+                        crate::effect::Restriction::PreventDamageFrom { sources, .. } => {
+                            !Self::object_filter_is_tap_sensitive(sources)
+                        }
+                        _ => false,
+                    }
                 }) =>
             {
                 false
@@ -8958,6 +9008,111 @@ impl GameState {
     /// (`effects_in_force_may_read_activation_records`). With every object
     /// derived, neither read recorded and no such effect, no derivation has
     /// an input a mana activation writes.
+    pub(crate) fn battlefield_flags_structural_digest(&self) -> u64 {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash as _, Hasher as _};
+        #[inline]
+        fn unordered_set_digest<T: std::hash::Hash>(set: &HashSet<T>, tag: u64, h: &mut DefaultHasher) {
+            if !set.is_empty() {
+                tag.hash(h);
+                set.len().hash(h);
+                let mut acc = 0u64;
+                for item in set {
+                    let mut ih = DefaultHasher::new();
+                    item.hash(&mut ih);
+                    acc = acc.wrapping_add(ih.finish());
+                }
+                acc.hash(h);
+            }
+        }
+        #[inline]
+        fn unordered_map_digest<K: std::hash::Hash, V: std::hash::Hash>(
+            map: &HashMap<K, V>,
+            tag: u64,
+            h: &mut DefaultHasher,
+        ) {
+            if !map.is_empty() {
+                tag.hash(h);
+                map.len().hash(h);
+                let mut acc = 0u64;
+                for (k, v) in map {
+                    let mut ih = DefaultHasher::new();
+                    k.hash(&mut ih);
+                    v.hash(&mut ih);
+                    acc = acc.wrapping_add(ih.finish());
+                }
+                acc.hash(h);
+            }
+        }
+        let f = self.battlefield_flags.as_ref();
+        let mut h = DefaultHasher::new();
+        unordered_set_digest(&f.tapped_permanents, 1, &mut h);
+        unordered_set_digest(&f.summoning_sick, 2, &mut h);
+        unordered_map_digest(&f.controller_at_last_refresh, 3, &mut h);
+        unordered_set_digest(&f.control_baseline_departed, 4, &mut h);
+        f.control_transition_pending.hash(&mut h);
+        unordered_map_digest(&f.damage_marked, 5, &mut h);
+        if !f.damage_marked_by_source.is_empty() {
+            6u64.hash(&mut h);
+            f.damage_marked_by_source.len().hash(&mut h);
+        }
+        unordered_map_digest(&f.battle_protectors, 7, &mut h);
+        unordered_set_digest(&f.monstrous, 8, &mut h);
+        unordered_set_digest(&f.dealt_damage_since_entered, 9, &mut h);
+        unordered_set_digest(&f.dealt_combat_damage_since_entered, 10, &mut h);
+        unordered_set_digest(&f.suspected, 11, &mut h);
+        unordered_set_digest(&f.prepared, 12, &mut h);
+        unordered_set_digest(&f.saddled_until_end_of_turn, 13, &mut h);
+        unordered_set_digest(&f.dealt_deathtouch_damage_since_sba, 14, &mut h);
+        unordered_set_digest(&f.damage_persists, 15, &mut h);
+        unordered_map_digest(&f.regeneration_shields, 16, &mut h);
+        unordered_map_digest(&f.regenerated_this_turn, 17, &mut h);
+        unordered_map_digest(&f.devoured_counts, 18, &mut h);
+        if !f.devoured_objects.is_empty() {
+            19u64.hash(&mut h);
+            f.devoured_objects.len().hash(&mut h);
+        }
+        unordered_set_digest(&f.solved_cases, 20, &mut h);
+        unordered_map_digest(&f.class_levels, 21, &mut h);
+        unordered_set_digest(&f.harnessed, 22, &mut h);
+        unordered_map_digest(&f.custom_statuses, 23, &mut h);
+        if !f.named_action_counts.is_empty() {
+            24u64.hash(&mut h);
+            f.named_action_counts.len().hash(&mut h);
+        }
+        unordered_map_digest(&f.custom_status_event_expiry, 25, &mut h);
+        unordered_set_digest(&f.renowned, 26, &mut h);
+        unordered_set_digest(&f.saga_entry_lore_processed, 27, &mut h);
+        unordered_set_digest(&f.flipped, 28, &mut h);
+        unordered_set_digest(&f.face_down, 29, &mut h);
+        unordered_set_digest(&f.manifested, 30, &mut h);
+        unordered_set_digest(&f.described_face_down, 31, &mut h);
+        unordered_set_digest(&f.cloaked, 32, &mut h);
+        unordered_set_digest(&f.fully_unlocked_rooms, 33, &mut h);
+        unordered_set_digest(&f.rooms_with_no_unlocked_door, 34, &mut h);
+        unordered_map_digest(&f.copied_room_unlocked_halves, 35, &mut h);
+        unordered_map_digest(&f.transform_count, 36, &mut h);
+        unordered_map_digest(&f.mutation_count, 37, &mut h);
+        unordered_set_digest(&f.phased_out, 38, &mut h);
+        unordered_map_digest(&f.phased_out_under_controller, 39, &mut h);
+        unordered_map_digest(&f.phased_out_under_departed_until_turn, 40, &mut h);
+        unordered_set_digest(&f.indirectly_phased_out, 41, &mut h);
+        if !f.phase_out_holds_by_source.is_empty() {
+            42u64.hash(&mut h);
+            f.phase_out_holds_by_source.len().hash(&mut h);
+        }
+        unordered_set_digest(&f.tap_on_held_phase_in, 43, &mut h);
+        unordered_set_digest(&f.phase_out_holds_release_on_untap, 44, &mut h);
+        unordered_map_digest(&f.phase_out_holds_until_visit_roll, 45, &mut h);
+        unordered_map_digest(&f.phase_out_holds_until_nth_spell, 46, &mut h);
+        if !f.phased_out_with_source.is_empty() {
+            47u64.hash(&mut h);
+            f.phased_out_with_source.len().hash(&mut h);
+        }
+        unordered_map_digest(&f.phase_out_holds_until_end_of_turn, 48, &mut h);
+        h.finish()
+    }
+
     /// The battlefield flags (tapped, summoning-sick, damage, phasing and the
     /// rest) as `digest` reads their `Debug` form.
     pub(crate) fn battlefield_flags_digest(&self, digest: impl FnOnce(&dyn std::fmt::Debug) -> u64) -> u64 {
