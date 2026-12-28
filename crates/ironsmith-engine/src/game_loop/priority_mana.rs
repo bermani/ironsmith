@@ -1517,6 +1517,7 @@ fn apply_mana_payment_plan_response_inner(
             // CR 601 proposal and let its caller continue that resolution.
             return Err(GameLoopError::ActionCancelled("effect-driven spell payment canceled".into()));
         }
+        decision_maker.on_action_cancelled(game, "mana payment canceled");
         return advance_priority_with_dm(game, trigger_queue, decision_maker);
     }
 
