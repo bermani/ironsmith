@@ -360,7 +360,7 @@ fn check_and_apply_sbas_with_inner(
 
     let (state_triggers, active_state_triggers) =
         crate::triggers::check_state_triggers(game, &trigger_queue.entries);
-    game.effect_store.active_state_trigger_conditions = active_state_triggers;
+    *game.effect_store.active_state_trigger_conditions = active_state_triggers;
     for trigger in state_triggers {
         trigger_queue.add(trigger);
     }

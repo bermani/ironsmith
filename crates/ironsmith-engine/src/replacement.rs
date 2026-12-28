@@ -830,6 +830,9 @@ pub struct ReplacementEffectManager {
 }
 
 impl ReplacementEffectManager {
+    pub(crate) fn has_candidates_for_kind(&self, kind: crate::events::EventKind) -> bool {
+        !self.effects.candidates_for(kind).is_empty()
+    }
     /// Create a new empty manager.
     pub fn new() -> Self {
         Self::default()

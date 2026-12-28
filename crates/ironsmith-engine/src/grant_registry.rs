@@ -1095,6 +1095,19 @@ pub struct Grant {
     pub source: GrantSource,
 }
 
+#[derive(Debug, Clone)]
+struct StaticGrantsCache {
+    mutation_revision: u64,
+    effects_revision: u64,
+    context_revision: u64,
+    turn_number: u32,
+    active_player: PlayerId,
+    phase: crate::game_state::Phase,
+    step: Option<crate::game_state::Step>,
+    grants: Vec<Grant>,
+    inspection: Vec<(ObjectId, PlayerId)>,
+}
+
 /// Registry for tracking all granted effects.
 #[derive(Debug, Clone, Default)]
 pub struct GrantRegistry {
@@ -1104,6 +1117,7 @@ pub struct GrantRegistry {
     next_permission_identity: u64,
     shared_usage_remaining:
         crate::incremental::TrackedValue<std::collections::HashMap<SharedGrantUsageId, u32>>,
+    static_grants_cache: std::cell::RefCell<Option<StaticGrantsCache>>,
 }
 
 impl Grant {
@@ -2468,6 +2482,54 @@ impl GrantRegistry {
     }
 
     fn collect_static_grants(
+        &self,
+        game: &crate::game_state::GameState,
+    ) -> (Vec<Grant>, Vec<(ObjectId, PlayerId)>) {
+        let can_cache = game.continuous_state_is_clean()
+            && crate::continuous::nested_regeneration_context(game).is_none();
+        let cache_key = can_cache.then(|| {
+            (
+                game.mutation_revision_for_fingerprint(),
+                game.effect_store.continuous_effects.revision(),
+                game.continuous_context_revision(),
+                game.turn.turn_number,
+                game.turn.active_player,
+                game.turn.phase,
+                game.turn.step,
+            )
+        });
+        if let Some((mr, er, cr, tn, ap, ph, st)) = cache_key {
+            if let Some(entry) = self.static_grants_cache.borrow().as_ref() {
+                if entry.mutation_revision == mr
+                    && entry.effects_revision == er
+                    && entry.context_revision == cr
+                    && entry.turn_number == tn
+                    && entry.active_player == ap
+                    && entry.phase == ph
+                    && entry.step == st
+                {
+                    return (entry.grants.clone(), entry.inspection.clone());
+                }
+            }
+        }
+        let result = self.collect_static_grants_uncached(game);
+        if let Some((mr, er, cr, tn, ap, ph, st)) = cache_key {
+            *self.static_grants_cache.borrow_mut() = Some(StaticGrantsCache {
+                mutation_revision: mr,
+                effects_revision: er,
+                context_revision: cr,
+                turn_number: tn,
+                active_player: ap,
+                phase: ph,
+                step: st,
+                grants: result.0.clone(),
+                inspection: result.1.clone(),
+            });
+        }
+        result
+    }
+
+    fn collect_static_grants_uncached(
         &self,
         game: &crate::game_state::GameState,
     ) -> (Vec<Grant>, Vec<(ObjectId, PlayerId)>) {

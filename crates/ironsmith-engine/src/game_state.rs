@@ -507,6 +507,33 @@ struct BattlefieldFlags {
     tapped_permanents: HashSet<ObjectId>,
     /// Creatures that have summoning sickness.
     summoning_sick: HashSet<ObjectId>,
+    control_transition_pending: bool,
+    /// Damage marked on creatures (cleared at cleanup step).
+    damage_marked: HashMap<ObjectId, u32>,
+    /// Phased-out permanents.
+    phased_out: HashSet<ObjectId>,
+    /// Infrequently mutated battlefield flags grouped behind copy-on-write storage.
+    cold: crate::cow::CowArc<ColdBattlefieldFlags>,
+}
+
+impl std::ops::Deref for BattlefieldFlags {
+    type Target = ColdBattlefieldFlags;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.cold
+    }
+}
+
+impl std::ops::DerefMut for BattlefieldFlags {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        crate::cow::CowArc::make_mut(&mut self.cold)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ColdBattlefieldFlags {
     /// Controller observed after the last continuous-state refresh.
     ///
     /// CR 302.6 cares whether control has been continuous since that
@@ -517,9 +544,6 @@ struct BattlefieldFlags {
     /// Permanents that left the battlefield since the last control-transition
     /// publication; they are not continuing incarnations for its comparison.
     control_baseline_departed: HashSet<ObjectId>,
-    control_transition_pending: bool,
-    /// Damage marked on creatures (cleared at cleanup step).
-    damage_marked: HashMap<ObjectId, u32>,
     /// The same marked damage split by the object that dealt it.
     damage_marked_by_source: HashMap<ObjectId, HashMap<ObjectId, u32>>,
     /// Player currently designated to protect each battle.
@@ -598,8 +622,6 @@ struct BattlefieldFlags {
     transform_count: HashMap<ObjectId, u64>,
     /// Number of times each battlefield permanent has mutated.
     mutation_count: HashMap<ObjectId, u32>,
-    /// Phased-out permanents.
-    phased_out: HashSet<ObjectId>,
     /// Controller under whose control a permanent directly phased out.
     phased_out_under_controller: HashMap<ObjectId, PlayerId>,
     /// CR 702.26n: permanents that phased out under a player who has since
@@ -1532,12 +1554,12 @@ pub struct EffectStore {
     registries: crate::cow::CowArc<EffectRegistries>,
     pub continuous_effects: ContinuousEffectManager,
     pub replacement_effects: crate::cow::CowArc<ReplacementEffectManager>,
-    pub prevention_effects: PreventionEffectManager,
+    pub prevention_effects: crate::cow::CowArc<PreventionEffectManager>,
     /// Tracker for "can't" effects (Rule 614.17).
     /// These are checked BEFORE events happen, not as replacements.
     pub cant_effects: crate::cow::CowArc<CantEffectTracker>,
     /// Tracker for "spend mana as though it were mana of any color" effects.
-    pub mana_spend_effects: ManaSpendEffectTracker,
+    pub mana_spend_effects: crate::cow::CowArc<ManaSpendEffectTracker>,
     /// Persistent: a resolving instruction queues one event per object it
     /// affects while the game is copied many times per object.
     pub pending_trigger_events: im::Vector<crate::triggers::TriggerEvent>,
@@ -1585,7 +1607,7 @@ pub struct EffectStore {
     /// Holding the events keeps each occurrence's key unique until the
     /// outermost resolution ends.
     pub(crate) matched_outcome_events: crate::cow::CowArc<HashMap<usize, crate::triggers::TriggerEvent>>,
-    pub active_state_trigger_conditions: HashSet<crate::triggers::ActiveStateTriggerKey>,
+    pub active_state_trigger_conditions: crate::cow::CowArc<HashSet<crate::triggers::ActiveStateTriggerKey>>,
     /// Registry for tracking granted alternative casts and abilities.
     pub grant_registry: crate::grant_registry::GrantRegistry,
 }
@@ -1680,9 +1702,9 @@ impl Default for EffectStore {
         Self {
             continuous_effects: ContinuousEffectManager::new(),
             replacement_effects: crate::cow::CowArc::new(ReplacementEffectManager::new()),
-            prevention_effects: PreventionEffectManager::new(),
-            cant_effects: CantEffectTracker::pristine().clone(),
-            mana_spend_effects: ManaSpendEffectTracker::new(),
+            prevention_effects: crate::cow::CowArc::new(PreventionEffectManager::new()),
+            cant_effects: CantEffectTracker::clone_pristine(),
+            mana_spend_effects: crate::cow::CowArc::new(ManaSpendEffectTracker::new()),
             registries: Default::default(),
             pending_trigger_events: im::Vector::new(),
             pending_hand_reveal_windows: Vec::new(),
@@ -1700,7 +1722,7 @@ impl Default for EffectStore {
             trigger_matching_holds: 0,
             action_observations_suppressed: false,
             matched_outcome_events: Default::default(),
-            active_state_trigger_conditions: HashSet::new(),
+            active_state_trigger_conditions: crate::cow::CowArc::new(HashSet::new()),
             grant_registry: crate::grant_registry::GrantRegistry::new(),
         }
     }
@@ -1938,11 +1960,11 @@ struct RuntimeCacheState {
     reconciled_controllers: Option<control_transitions::ControlInputs>,
     payment_restriction_presence: Cell<Option<PaymentRestrictionPresenceCache>>,
     enter_as_copy_sources: RefCell<Option<EnterAsCopySourceCache>>,
-    static_effects_cache: RefCell<crate::static_ability_processor::StaticEffectsCache>,
+    static_effects_cache: RefCell<crate::cow::CowArc<crate::static_ability_processor::StaticEffectsCache>>,
     trigger_registry: RefCell<Option<Arc<crate::triggers::check::TriggerRegistry>>>,
-    object_snapshot_cache: RefCell<ObjectSnapshotCache>,
-    dirty_characteristics_memo: RefCell<DirtyCharacteristicsMemo>,
-    effect_free_baseline: RefCell<EffectFreeBaseline>,
+    object_snapshot_cache: RefCell<crate::cow::CowArc<ObjectSnapshotCache>>,
+    dirty_characteristics_memo: RefCell<crate::cow::CowArc<DirtyCharacteristicsMemo>>,
+    effect_free_baseline: RefCell<crate::cow::CowArc<EffectFreeBaseline>>,
     /// Per-source results of the three board scans that run on every refresh,
     /// keyed by the effect-free baseline's characteristics `Arc` (see
     /// `GameState::effect_free_view`).
@@ -2081,13 +2103,13 @@ impl RuntimeCacheState {
             reconciled_controllers: None,
             payment_restriction_presence: Cell::new(None),
             enter_as_copy_sources: RefCell::new(None),
-            static_effects_cache: RefCell::new(
+            static_effects_cache: RefCell::new(crate::cow::CowArc::new(
                 crate::static_ability_processor::StaticEffectsCache::default(),
-            ),
+            )),
             trigger_registry: RefCell::new(None),
-            object_snapshot_cache: RefCell::new(ObjectSnapshotCache::default()),
-            dirty_characteristics_memo: RefCell::new(DirtyCharacteristicsMemo::default()),
-            effect_free_baseline: RefCell::new(EffectFreeBaseline::default()),
+            object_snapshot_cache: RefCell::new(Default::default()),
+            dirty_characteristics_memo: RefCell::new(Default::default()),
+            effect_free_baseline: RefCell::new(Default::default()),
             source_indexes: Default::default(),
             replacement_discovery_memo: RefCell::new(None),
             sba_candidates: RefCell::new(Default::default()),
@@ -3813,8 +3835,28 @@ impl CantEffectTracker {
         EMPTY.get_or_init(|| crate::cow::CowArc::new(Self::new()))
     }
 
+    fn clone_pristine() -> crate::cow::CowArc<Self> {
+        thread_local! {
+            static TLS_EMPTY: crate::cow::CowArc<CantEffectTracker> =
+                crate::cow::CowArc::new(CantEffectTracker::new());
+        }
+        TLS_EMPTY.with(|c| c.clone())
+    }
+
     fn is_pristine(&self) -> bool {
+        thread_local! {
+            static TLS_EMPTY_PTR: usize = 0;
+        }
         std::ptr::eq(self, &**Self::pristine())
+            || Self::clone_pristine_ptr_eq(self)
+    }
+
+    fn clone_pristine_ptr_eq(other: &Self) -> bool {
+        thread_local! {
+            static TLS_EMPTY: crate::cow::CowArc<CantEffectTracker> =
+                crate::cow::CowArc::new(CantEffectTracker::new());
+        }
+        TLS_EMPTY.with(|c| std::ptr::eq(other, &**c))
     }
 
     /// Create a new empty tracker.
@@ -5957,9 +5999,9 @@ pub struct GameState {
     // Host-provided fallback for named cards outside this game's registered pool.
     conjure_loader: Option<fn(&str) -> Result<Vec<crate::cards::CardDefinition>, String>>,
     /// Monotonic, game-local vocabulary from admitted card definitions.
-    custom_subtypes: Vec<Subtype>,
-    named_ability_counter_programs: std::collections::BTreeMap<crate::object::CounterType, Vec<crate::ability::Ability>>,
-    pub(crate) object_groups: crate::object_groups::ObjectGroupStore,
+    custom_subtypes: crate::cow::CowArc<Vec<Subtype>>,
+    named_ability_counter_programs: crate::cow::CowArc<std::collections::BTreeMap<crate::object::CounterType, Vec<crate::ability::Ability>>>,
+    pub(crate) object_groups: crate::cow::CowArc<crate::object_groups::ObjectGroupStore>,
     // Players
     pub players: crate::incremental::TrackedValue<Vec<Player>>,
 
@@ -6756,9 +6798,9 @@ impl GameState {
             .unwrap_or(PlayerId::from_index(0));
 
         Self {
-            custom_subtypes: Vec::new(),
-            named_ability_counter_programs: std::collections::BTreeMap::new(),
-            object_groups: crate::object_groups::ObjectGroupStore::default(),
+            custom_subtypes: Default::default(),
+            named_ability_counter_programs: Default::default(),
+            object_groups: Default::default(),
             players: players.into(),
             conjure_loader: None,
             object_store: Default::default(),
@@ -12616,7 +12658,7 @@ impl GameState {
     /// Record a native object without asserting that a creation has arrived
     /// in any game zone. Only originless entry preparation uses this path.
     fn record_new_object(&mut self, mut object: Object) -> (Zone, ObjectId, PlayerId) {
-        for (kind, program) in &self.named_ability_counter_programs {
+        for (kind, program) in self.named_ability_counter_programs.iter() {
             object.counters.bind_named_ability_program(*kind, program.clone());
         }
         let mut associations_changed = false;
@@ -12745,7 +12787,7 @@ impl GameState {
         let mut result: Vec<_> = family.all_subtypes().iter().copied()
             .filter(|ty| matches!(ty, Subtype::Custom(_)) || !ty.is_custom_vocabulary())
             .collect();
-        for &subtype in &self.custom_subtypes {
+        for &subtype in self.custom_subtypes.iter() {
             if subtype.belongs_to_family(family) && !result.contains(&subtype) {
                 result.push(subtype);
             }
