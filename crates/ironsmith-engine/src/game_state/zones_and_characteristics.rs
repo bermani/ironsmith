@@ -6492,8 +6492,6 @@ retain_original_types: false, retain_original_name: false,
         Some(crate::continuous::CalculatedCharacteristics {
             copy_values: None,
             has_copy_overlay: false,
-            name_set_timestamp: None,
-            alternate_name: None,
             name: "".into(),
             mana_cost: None,
             linked_face_mana_value: None,
@@ -6506,20 +6504,15 @@ retain_original_types: false, retain_original_name: false,
             card_types: Vec::new().into(),
             subtypes: Vec::new().into(),
             supertypes: Vec::new().into(),
-            world_supertype_since: None,
             colors: crate::color::ColorSet::COLORLESS,
             loyalty: None,
             defense: None,
             abilities: Vec::new().into(),
             static_abilities: Vec::new().into(),
-            numeric_range_error: None,
-            numeric_choice_error: None,
-            text_change_error: None,
             spell_effect: Arc::new(crate::snapshot::SpellProgramState::Absent),
-            text_changes: Vec::new(),
-            ability_gain_prohibitions: Vec::new(),
             aura_attach_filter: None,
             controller: owner,
+            rare: None,
         })
     }
 
@@ -7397,8 +7390,6 @@ retain_original_types: false, retain_original_name: false,
                 .unwrap_or_else(|| CalculatedCharacteristics {
                     copy_values: None,
                     has_copy_overlay: false,
-                    name_set_timestamp: None,
-                    alternate_name: object.split_other_half_name().map(str::to_string),
                     name: object.name.clone(),
                     mana_cost: object.mana_cost.clone(),
                     linked_face_mana_value: object.linked_face_mana_value(),
@@ -7414,10 +7405,6 @@ retain_original_types: false, retain_original_name: false,
                     card_types: object.zone_card_types().to_vec().into(),
                     subtypes: object.zone_subtypes().to_vec().into(),
                     supertypes: object.zone_supertypes().to_vec().into(),
-                    world_supertype_since: object
-                        .supertypes
-                        .contains(&crate::types::Supertype::World)
-                        .then_some(0),
                     colors: object.colors(),
                     loyalty: object.base_loyalty,
                     defense: object.base_defense,
@@ -7439,16 +7426,18 @@ retain_original_types: false, retain_original_name: false,
                         )
                         .collect::<Vec<_>>()
                         .into(),
-                    numeric_range_error: None,
-                    numeric_choice_error: None,
-                    text_change_error: None,
                     spell_effect: Arc::new(crate::snapshot::SpellProgramState::from_option(
                         object.spell_effect_owned(),
                     )),
-                    text_changes: Vec::new(),
-                    ability_gain_prohibitions: Vec::new(),
                     aura_attach_filter: object.aura_attach_filter_owned(),
                     controller: self.controller_of(object),
+                    rare: crate::continuous::RareCharacteristics::from_split_and_world(
+                        object.split_other_half_name(),
+                        object
+                            .supertypes
+                            .contains(&crate::types::Supertype::World)
+                            .then_some(0),
+                    ),
                 });
 
         if chars.validate_numeric_range().is_err() {

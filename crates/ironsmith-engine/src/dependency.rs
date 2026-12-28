@@ -26,7 +26,7 @@
 //! toughness 1/1") and an anthem from a creature. The anthem depends on Humility
 //! because Humility removing abilities would stop the anthem from applying.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ability::{Ability, AbilityKind, ActivatedAbilityRuntimeExt as _};
 use crate::continuous::{
@@ -294,7 +294,7 @@ pub(crate) fn chars_class_representatives(
     objects: &ObjectMap,
     game: &GameState,
 ) -> Vec<ObjectId> {
-    let mut seen: HashSet<u64> = HashSet::default();
+    let mut seen: rustc_hash::FxHashSet<u64> = rustc_hash::FxHashSet::default();
     let mut representatives = Vec::new();
     let mut ids: Vec<ObjectId> = baseline.keys().copied().collect();
     ids.sort_unstable();
@@ -760,7 +760,7 @@ fn evaluate_value(
             ValueEval::Scalar(count.saturating_mul(*multiplier))
         }
         Value::GreatestSharedCreatureTypeCount(filter) => {
-            let mut counts = HashMap::new();
+            let mut counts = crate::FxMap::default();
             for (id, chars) in baseline {
                 let Some(obj) = objects.get(id) else {
                     continue;
@@ -769,7 +769,7 @@ fn evaluate_value(
                     continue;
                 }
                 let controller_group = filter.controller.as_ref().map(|_| chars.controller);
-                let mut types_on_object = HashSet::new();
+                let mut types_on_object = rustc_hash::FxHashSet::default();
                 for subtype in &chars.subtypes {
                     if subtype.is_creature_type() && types_on_object.insert(*subtype) {
                         let count = counts.entry((controller_group, *subtype)).or_insert(0i32);
@@ -799,7 +799,7 @@ fn evaluate_value(
             }
         }
         Value::CreatureTypesAmong(filter) => {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = rustc_hash::FxHashSet::default();
             for (id, chars) in baseline {
                 let Some(obj) = objects.get(id) else {
                     continue;
@@ -815,7 +815,7 @@ fn evaluate_value(
             ValueEval::Scalar(seen.len() as i32)
         }
         Value::PlaneswalkerTypesAmong(filter) => {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = rustc_hash::FxHashSet::default();
             for (id, chars) in baseline {
                 let Some(obj) = objects.get(id) else {
                     continue;
@@ -831,7 +831,7 @@ fn evaluate_value(
             ValueEval::Scalar(seen.len() as i32)
         }
         Value::SubtypesAmong { family, filter } => {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = rustc_hash::FxHashSet::default();
             for (id, chars) in baseline {
                 let Some(obj) = objects.get(id) else {
                     continue;
@@ -848,7 +848,7 @@ fn evaluate_value(
         }
         Value::CardTypesAmong(filter) | Value::PermanentTypesAmong(filter) => {
             let permanent_only = matches!(value, Value::PermanentTypesAmong(_));
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = rustc_hash::FxHashSet::default();
             for (id, chars) in baseline {
                 let Some(obj) = objects.get(id) else {
                     continue;
@@ -2136,8 +2136,8 @@ pub fn needs_baseline_dependency_sort(effects: &[&ContinuousEffect], game: &Game
     }
 
     // Dependencies are only meaningful within the same P/T sublayer.
-    let mut by_sublayer: HashMap<Option<PtSublayer>, Vec<&ContinuousEffect>> =
-        HashMap::with_capacity(4);
+    let mut by_sublayer: rustc_hash::FxHashMap<Option<PtSublayer>, Vec<&ContinuousEffect>> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(4, Default::default());
     for &effect in effects {
         by_sublayer
             .entry(effect.modification.pt_sublayer())
@@ -2180,6 +2180,26 @@ fn non_pt_group_has_trivial_ordering(effects: &[&ContinuousEffect], game: &GameS
     }
 
     if identical_unconditioned_additive_group(effects) {
+        return true;
+    }
+
+    if effects.iter().all(|effect| {
+        effect.condition.is_none()
+            && !effect.has_source_controller_context()
+            && match &effect.applies_to {
+                EffectTarget::Source | EffectTarget::Specific(_) => true,
+                EffectTarget::Filter(f) => f.source,
+                _ => false,
+            }
+            && matches!(
+                effect.modification,
+                Modification::AddCardTypes(_)
+                    | Modification::AddSubtypes(_)
+                    | Modification::AddSupertypes(_)
+                    | Modification::AddAllSubtypesOfFamily(_)
+                    | Modification::AddColors(_)
+            )
+    }) {
         return true;
     }
 
@@ -3443,7 +3463,7 @@ pub fn started_groups_for_sort<'a>(
     objects: &ObjectMap,
     game: &GameState,
 ) -> HashSet<ContinuousEffectGroupId> {
-    let mut started = HashSet::new();
+    let mut started = HashSet::default();
     for effect in effects {
         let Some(group) = effect.group else {
             continue;
@@ -3471,7 +3491,7 @@ pub fn sort_layer_effects_with_baseline<'a>(
         baseline,
         objects,
         game,
-        &HashSet::new(),
+        &HashSet::default(),
     )
 }
 
@@ -3491,7 +3511,7 @@ pub fn sort_layer_effects_with_baseline_and_started_groups<'a>(
     if layer == Layer::PowerToughness {
         // Group by sublayer
         let mut by_sublayer: HashMap<Option<PtSublayer>, Vec<&ContinuousEffect>> =
-            HashMap::with_capacity(4);
+            HashMap::with_capacity_and_hasher(4, Default::default());
         for &effect in effects {
             let sublayer = effect.modification.pt_sublayer();
             by_sublayer.entry(sublayer).or_default().push(effect);
@@ -3745,7 +3765,7 @@ pub fn sort_layer_effects<'a>(effects: &[&'a ContinuousEffect]) -> Vec<&'a Conti
 
     if layer == Layer::PowerToughness {
         // Group by sublayer
-        let mut by_sublayer: HashMap<Option<PtSublayer>, Vec<&ContinuousEffect>> = HashMap::new();
+        let mut by_sublayer: crate::FxMap<Option<PtSublayer>, Vec<&ContinuousEffect>> = crate::FxMap::default();
         for &effect in effects {
             let sublayer = effect.modification.pt_sublayer();
             by_sublayer.entry(sublayer).or_default().push(effect);
@@ -3895,7 +3915,7 @@ mod tests {
             .card_types(vec![CardType::Creature])
             .build();
         let id = game.create_object_from_card(&card, PlayerId(0), crate::zone::Zone::Battlefield);
-        let baseline = HashMap::from([(id, game.calculated_characteristics(id).unwrap())]);
+        let baseline = HashMap::from_iter([(id, game.calculated_characteristics(id).unwrap())]);
         let keyword = StaticAbility::first_strike();
         let mut grant = create_test_effect(2, 20, Modification::AddAbility(keyword.clone()));
         grant.applies_to = EffectTarget::Specific(id);
@@ -3916,7 +3936,7 @@ mod tests {
                 &baseline,
                 game.objects_map(),
                 &game,
-                &HashSet::new(),
+                &HashSet::default(),
             );
             assert_eq!(sorted[0].id, grant.id);
         }
@@ -3980,13 +4000,11 @@ mod tests {
         let objects = [(object.id, Arc::new(object.clone()))]
             .into_iter()
             .collect::<crate::game_state::ObjectMap>();
-        let baseline = HashMap::from([(
+        let baseline = HashMap::from_iter([(
             object.id,
             CalculatedCharacteristics {
                 copy_values: None,
                 has_copy_overlay: false,
-                alternate_name: object.split_other_half_name().map(str::to_string),
-                name_set_timestamp: None,
                 name: object.name.clone(),
                 mana_cost: object.mana_cost.clone(),
                 linked_face_mana_value: object.linked_face_mana_value(),
@@ -3999,20 +4017,15 @@ mod tests {
                 card_types: object.card_types.clone(),
                 subtypes: object.subtypes.clone(),
                 supertypes: object.supertypes.clone(),
-                world_supertype_since: None,
                 colors: object.colors(),
                 loyalty: object.base_loyalty,
                 defense: object.base_defense,
                 abilities: object.abilities.clone().into(),
                 static_abilities: Vec::new().into(),
-                numeric_range_error: None,
-                numeric_choice_error: None,
-                text_change_error: None,
                 spell_effect: std::sync::Arc::new(crate::snapshot::SpellProgramState::Absent),
-                text_changes: Vec::new(),
-                ability_gain_prohibitions: Vec::new(),
                 aura_attach_filter: object.aura_attach_filter_owned(),
                 controller: object.owner,
+                rare: crate::continuous::RareCharacteristics::from_split_and_world(object.split_other_half_name(), None),
             },
         )]);
         let game = GameState::new(vec!["Alice".to_string()], 20);
@@ -4023,7 +4036,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -4050,13 +4063,11 @@ mod tests {
         let objects = [(land.id, Arc::new(land.clone()))]
             .into_iter()
             .collect::<crate::game_state::ObjectMap>();
-        let baseline = HashMap::from([(
+        let baseline = HashMap::from_iter([(
             land.id,
             CalculatedCharacteristics {
                 copy_values: None,
                 has_copy_overlay: false,
-                alternate_name: land.split_other_half_name().map(str::to_string),
-                name_set_timestamp: None,
                 name: land.name.clone(),
                 mana_cost: land.mana_cost.clone(),
                 linked_face_mana_value: land.linked_face_mana_value(),
@@ -4069,20 +4080,15 @@ mod tests {
                 card_types: land.card_types.clone(),
                 subtypes: land.subtypes.clone(),
                 supertypes: land.supertypes.clone(),
-                world_supertype_since: None,
                 colors: land.colors(),
                 loyalty: land.base_loyalty,
                 defense: land.base_defense,
                 abilities: land.abilities.clone().into(),
                 static_abilities: Vec::new().into(),
-                numeric_range_error: None,
-                numeric_choice_error: None,
-                text_change_error: None,
                 spell_effect: std::sync::Arc::new(crate::snapshot::SpellProgramState::Absent),
-                text_changes: Vec::new(),
-                ability_gain_prohibitions: Vec::new(),
                 aura_attach_filter: land.aura_attach_filter_owned(),
                 controller: land.owner,
+                rare: crate::continuous::RareCharacteristics::from_split_and_world(land.split_other_half_name(), None),
             },
         )]);
         let game = GameState::new(vec!["Alice".to_string()], 20);
@@ -4147,7 +4153,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -4193,13 +4199,11 @@ mod tests {
         let objects = [(land.id, Arc::new(land.clone()))]
             .into_iter()
             .collect::<crate::game_state::ObjectMap>();
-        let baseline = HashMap::from([(
+        let baseline = HashMap::from_iter([(
             land.id,
             CalculatedCharacteristics {
                 copy_values: None,
                 has_copy_overlay: false,
-                alternate_name: land.split_other_half_name().map(str::to_string),
-                name_set_timestamp: None,
                 name: land.name.clone(),
                 mana_cost: land.mana_cost.clone(),
                 linked_face_mana_value: land.linked_face_mana_value(),
@@ -4212,20 +4216,15 @@ mod tests {
                 card_types: land.card_types.clone(),
                 subtypes: land.subtypes.clone(),
                 supertypes: land.supertypes.clone(),
-                world_supertype_since: None,
                 colors: land.colors(),
                 loyalty: land.base_loyalty,
                 defense: land.base_defense,
                 abilities: land.abilities.clone().into(),
                 static_abilities: Vec::new().into(),
-                numeric_range_error: None,
-                numeric_choice_error: None,
-                text_change_error: None,
                 spell_effect: std::sync::Arc::new(crate::snapshot::SpellProgramState::Absent),
-                text_changes: Vec::new(),
-                ability_gain_prohibitions: Vec::new(),
                 aura_attach_filter: land.aura_attach_filter_owned(),
                 controller: land.owner,
+                rare: crate::continuous::RareCharacteristics::from_split_and_world(land.split_other_half_name(), None),
             },
         )]);
         let game = GameState::new(vec!["Alice".to_string()], 20);
@@ -4284,7 +4283,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -4388,13 +4387,11 @@ mod tests {
         let objects = [(object.id, Arc::new(object.clone()))]
             .into_iter()
             .collect::<crate::game_state::ObjectMap>();
-        let baseline = HashMap::from([(
+        let baseline = HashMap::from_iter([(
             object.id,
             CalculatedCharacteristics {
                 copy_values: None,
                 has_copy_overlay: false,
-                alternate_name: object.split_other_half_name().map(str::to_string),
-                name_set_timestamp: None,
                 name: object.name.clone(),
                 mana_cost: object.mana_cost.clone(),
                 linked_face_mana_value: object.linked_face_mana_value(),
@@ -4413,20 +4410,15 @@ mod tests {
                 card_types: object.card_types.clone(),
                 subtypes: object.subtypes.clone(),
                 supertypes: object.supertypes.clone(),
-                world_supertype_since: None,
                 colors: object.colors(),
                 loyalty: object.base_loyalty,
                 defense: object.base_defense,
                 abilities: object.abilities.clone().into(),
                 static_abilities: Vec::new().into(),
-                numeric_range_error: None,
-                numeric_choice_error: None,
-                text_change_error: None,
                 spell_effect: std::sync::Arc::new(crate::snapshot::SpellProgramState::Absent),
-                text_changes: Vec::new(),
-                ability_gain_prohibitions: Vec::new(),
                 aura_attach_filter: object.aura_attach_filter_owned(),
                 controller: object.owner,
+                rare: crate::continuous::RareCharacteristics::from_split_and_world(object.split_other_half_name(), None),
             },
         )]);
         let game = GameState::new(vec!["Alice".to_string()], 20);
@@ -4635,8 +4627,6 @@ mod tests {
         CalculatedCharacteristics {
             copy_values: None,
             has_copy_overlay: false,
-            alternate_name: object.split_other_half_name().map(str::to_string),
-            name_set_timestamp: None,
             name: object.name.clone(),
             mana_cost: object.mana_cost.clone(),
             linked_face_mana_value: object.linked_face_mana_value(),
@@ -4655,20 +4645,15 @@ mod tests {
             card_types: object.card_types.clone(),
             subtypes: object.subtypes.clone(),
             supertypes: object.supertypes.clone(),
-            world_supertype_since: None,
             colors: object.colors(),
             loyalty: object.base_loyalty,
             defense: object.base_defense,
             abilities: object.abilities.clone().into(),
             static_abilities: Vec::new().into(),
-            numeric_range_error: None,
-                numeric_choice_error: None,
-            text_change_error: None,
             spell_effect: std::sync::Arc::new(crate::snapshot::SpellProgramState::Absent),
-            text_changes: Vec::new(),
-            ability_gain_prohibitions: Vec::new(),
             aura_attach_filter: object.aura_attach_filter_owned(),
             controller: object.owner,
+            rare: crate::continuous::RareCharacteristics::from_split_and_world(object.split_other_half_name(), None),
         }
     }
 
@@ -4868,7 +4853,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
 
@@ -4884,7 +4869,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
 
@@ -4898,7 +4883,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -5049,7 +5034,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
         assert!(!effect_depends_on_with_baseline_and_started_groups(
@@ -5058,7 +5043,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
         let sorted =
@@ -5104,7 +5089,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -5146,7 +5131,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
     }
@@ -5189,7 +5174,7 @@ mod tests {
             &baseline,
             &objects,
             &game,
-            &HashSet::new(),
+            &HashSet::default(),
             None,
         ));
         let sorted = sort_layer_effects_with_baseline(&[&copy, &grant], &baseline, &objects, &game);

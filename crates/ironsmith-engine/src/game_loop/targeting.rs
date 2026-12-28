@@ -5749,7 +5749,7 @@ pub(crate) fn current_stack_entry_target_assignments(
         .validate_numeric_range()
         .map_err(crate::effects::ExecutionError::ContinuousDiscovery)?;
     for assignment in &mut assignments {
-        for change in &chars.text_changes {
+        for change in chars.text_changes() {
             assignment.spec = crate::continuous::text_change_predicates::rewrite_choose_spec_words(
                 &assignment.spec,
                 *change,

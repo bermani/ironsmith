@@ -327,8 +327,10 @@ fn preview_for_cast(
                 return false;
             }
             let view = crate::derived_view::DerivedGameView::new(game);
-            !can_exclude_providers(game, &view)
-                && game.objects_in_deterministic_order()
+            if can_exclude_providers(game, &view) {
+                return false;
+            }
+            game.objects_in_deterministic_order()
                     .into_iter()
                     .map(|object| object.id)
                     .filter(|source| !game.is_phased_out(*source))

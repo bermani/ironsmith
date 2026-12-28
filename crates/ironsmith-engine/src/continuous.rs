@@ -349,6 +349,21 @@ thread_local! {
     /// check then decides and latches the real result.
     static IN_PROGRESS_DURATION_PREDICATES: RefCell<HashSet<ContinuousEffectId>> =
         RefCell::new(HashSet::new());
+    static NESTED_CONTEXT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static PREDICATE_CONTEXT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn bump_nested_context_epoch() {
+    NESTED_CONTEXT_EPOCH.with(|epoch| {
+        epoch.set(epoch.get().wrapping_add(1));
+    });
+}
+
+fn bump_predicate_context_epoch() {
+    PREDICATE_CONTEXT_EPOCH.with(|epoch| {
+        epoch.set(epoch.get().wrapping_add(1));
+    });
+    bump_nested_context_epoch();
 }
 
 struct DurationPredicateEvaluationGuard(ContinuousEffectId);
@@ -360,6 +375,9 @@ impl DurationPredicateEvaluationGuard {
         // re-entry path, and its Drop re-borrows the same RefCell.
         let inserted =
             IN_PROGRESS_DURATION_PREDICATES.with(|in_progress| in_progress.borrow_mut().insert(id));
+        if inserted {
+            bump_predicate_context_epoch();
+        }
         inserted.then(|| Self(id))
     }
 }
@@ -369,6 +387,7 @@ impl Drop for DurationPredicateEvaluationGuard {
         IN_PROGRESS_DURATION_PREDICATES.with(|in_progress| {
             in_progress.borrow_mut().remove(&self.0);
         });
+        bump_predicate_context_epoch();
     }
 }
 
@@ -2498,6 +2517,46 @@ impl ContinuousEffect {
 // These functions calculate an object's characteristics after applying all
 // continuous effects in the correct layer order.
 
+#[derive(Debug, Clone, Default)]
+pub struct RareCharacteristics {
+    /// A provisional layer computation that could not fit the native signed
+    /// P/T domain. Checked owners reject it before publishing any snapshot.
+    pub(crate) numeric_range_error: Option<(&'static str, i128)>,
+    pub(crate) numeric_choice_error: Option<&'static str>,
+    pub(crate) text_change_error: Option<text_changes::TextChangeDomainError>,
+    /// A second current split-card name, cleared when layer 1 replaces names.
+    pub alternate_name: Option<String>,
+    /// Layer 3 timestamp of the most recent effect that replaced all names.
+    pub name_set_timestamp: Option<u64>,
+    /// Timestamp at which the object most recently began continuously having
+    /// the World supertype. This is tracked through layers so the world-rule
+    /// SBA can distinguish printed/copied World from a later granted World
+    /// supertype and can detect simultaneous ties.
+    pub world_supertype_since: Option<u64>,
+    /// Directed substitutions used to reread a spell's announced target specs.
+    pub text_changes: Vec<ironsmith_core::TextChange>,
+    /// Ability templates that this object is prohibited from having or gaining
+    /// while the corresponding layer-6 continuous effects apply.
+    pub(crate) ability_gain_prohibitions: Vec<Ability>,
+}
+
+impl RareCharacteristics {
+    #[inline]
+    pub(crate) fn from_split_and_world(
+        alternate_name: Option<&str>,
+        world_supertype_since: Option<u64>,
+    ) -> Option<Box<Self>> {
+        if alternate_name.is_none() && world_supertype_since.is_none() {
+            return None;
+        }
+        Some(Box::new(Self {
+            alternate_name: alternate_name.map(str::to_string),
+            world_supertype_since,
+            ..Self::default()
+        }))
+    }
+}
+
 /// Calculated characteristics for an object after applying continuous effects.
 #[derive(Debug, Clone)]
 pub struct CalculatedCharacteristics {
@@ -2506,16 +2565,7 @@ pub struct CalculatedCharacteristics {
     pub(crate) copy_values: Option<Arc<CopiableValues>>,
     /// A layer-1 effect supplied these values over the object's own text box.
     pub(crate) has_copy_overlay: bool,
-    /// A provisional layer computation that could not fit the native signed
-    /// P/T domain. Checked owners reject it before publishing any snapshot.
-    pub(crate) numeric_range_error: Option<(&'static str, i128)>,
-    pub(crate) numeric_choice_error: Option<&'static str>,
-    pub(crate) text_change_error: Option<text_changes::TextChangeDomainError>,
     pub name: SharedStr,
-    /// A second current split-card name, cleared when layer 1 replaces names.
-    pub alternate_name: Option<String>,
-    /// Layer 3 timestamp of the most recent effect that replaced all names.
-    pub name_set_timestamp: Option<u64>,
     // Shared with the object when no effect rewrote it.
     pub mana_cost: Option<crate::object::SharedValue<ManaCost>>,
     /// Noncopiable linked-face mana value of the current view. Copy and
@@ -2533,11 +2583,6 @@ pub struct CalculatedCharacteristics {
     pub card_types: SharedVec<CardType>,
     pub subtypes: SharedVec<Subtype>,
     pub supertypes: SharedVec<Supertype>,
-    /// Timestamp at which the object most recently began continuously having
-    /// the World supertype. This is tracked through layers so the world-rule
-    /// SBA can distinguish printed/copied World from a later granted World
-    /// supertype and can detect simultaneous ties.
-    pub world_supertype_since: Option<u64>,
     pub colors: ColorSet,
     pub loyalty: Option<u32>,
     /// Copiable printed defense number; current defense counters are separate.
@@ -2548,18 +2593,134 @@ pub struct CalculatedCharacteristics {
     /// Current layer-derived spell program. Raw object programs and captured
     /// stack abilities remain immutable, separately owned definitions.
     pub spell_effect: Arc<crate::snapshot::SpellProgramState<crate::effect::Effect>>,
-    /// Directed substitutions used to reread a spell's announced target specs.
-    pub text_changes: Vec<ironsmith_core::TextChange>,
     /// Static abilities currently applying (including from effects).
     pub static_abilities: SharedVec<StaticAbility>,
-    /// Ability templates that this object is prohibited from having or gaining
-    /// while the corresponding layer-6 continuous effects apply.
-    pub(crate) ability_gain_prohibitions: Vec<Ability>,
     pub aura_attach_filter: Option<crate::object::AuraAttachmentFilter>,
     pub controller: PlayerId,
+    /// Cold/rare characteristics (errors, split alternate names, World timestamps,
+    /// text changes, ability gain prohibitions) boxed to keep CalculatedCharacteristics compact.
+    pub(crate) rare: Option<Box<RareCharacteristics>>,
 }
 
 impl CalculatedCharacteristics {
+    #[inline]
+    pub(crate) fn rare_mut(&mut self) -> &mut RareCharacteristics {
+        self.rare
+            .get_or_insert_with(|| Box::new(RareCharacteristics::default()))
+    }
+
+    #[inline]
+    pub fn alternate_name(&self) -> Option<&str> {
+        self.rare
+            .as_ref()
+            .and_then(|r| r.alternate_name.as_deref())
+    }
+
+    #[inline]
+    pub fn name_set_timestamp(&self) -> Option<u64> {
+        self.rare.as_ref().and_then(|r| r.name_set_timestamp)
+    }
+
+    #[inline]
+    pub fn world_supertype_since(&self) -> Option<u64> {
+        self.rare.as_ref().and_then(|r| r.world_supertype_since)
+    }
+
+    #[inline]
+    pub fn text_changes(&self) -> &[ironsmith_core::TextChange] {
+        self.rare
+            .as_ref()
+            .map_or(&[], |r| r.text_changes.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn text_change_error(&self) -> Option<&text_changes::TextChangeDomainError> {
+        self.rare
+            .as_ref()
+            .and_then(|r| r.text_change_error.as_ref())
+    }
+
+    #[inline]
+    pub(crate) fn numeric_choice_error(&self) -> Option<&'static str> {
+        self.rare.as_ref().and_then(|r| r.numeric_choice_error)
+    }
+
+    #[inline]
+    pub(crate) fn numeric_range_error(&self) -> Option<(&'static str, i128)> {
+        self.rare.as_ref().and_then(|r| r.numeric_range_error)
+    }
+
+    #[inline]
+    pub(crate) fn ability_gain_prohibitions(&self) -> &[Ability] {
+        self.rare
+            .as_ref()
+            .map_or(&[], |r| r.ability_gain_prohibitions.as_slice())
+    }
+
+    #[inline]
+    pub(crate) fn set_alternate_name(&mut self, name: Option<String>) {
+        if let Some(name) = name {
+            self.rare_mut().alternate_name = Some(name);
+        } else if let Some(r) = &mut self.rare {
+            r.alternate_name = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_name_set_timestamp(&mut self, timestamp: Option<u64>) {
+        if let Some(timestamp) = timestamp {
+            self.rare_mut().name_set_timestamp = Some(timestamp);
+        } else if let Some(r) = &mut self.rare {
+            r.name_set_timestamp = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_world_supertype_since(&mut self, since: Option<u64>) {
+        if let Some(since) = since {
+            self.rare_mut().world_supertype_since = Some(since);
+        } else if let Some(r) = &mut self.rare {
+            r.world_supertype_since = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_text_change_error(
+        &mut self,
+        error: Option<text_changes::TextChangeDomainError>,
+    ) {
+        if let Some(error) = error {
+            self.rare_mut().text_change_error = Some(error);
+        } else if let Some(r) = &mut self.rare {
+            r.text_change_error = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_numeric_choice_error(&mut self, error: Option<&'static str>) {
+        if let Some(error) = error {
+            self.rare_mut().numeric_choice_error = Some(error);
+        } else if let Some(r) = &mut self.rare {
+            r.numeric_choice_error = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_numeric_range_error(&mut self, error: Option<(&'static str, i128)>) {
+        if let Some(error) = error {
+            self.rare_mut().numeric_range_error = Some(error);
+        } else if let Some(r) = &mut self.rare {
+            r.numeric_range_error = None;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear_text_changes(&mut self) {
+        if let Some(r) = &mut self.rare {
+            r.text_changes.clear();
+        }
+    }
+
     pub(crate) fn has_casting_ability(&self, object: &Object) -> bool {
         self.abilities.casting_ability_loss.is_none() && self.copy_values.as_ref()
             .map_or_else(|| object.has_intrinsic_casting_ability(), |values| values.has_casting_ability())
@@ -2568,13 +2729,13 @@ impl CalculatedCharacteristics {
     pub(crate) fn validate_numeric_range(
         &self,
     ) -> Result<(), crate::static_ability_processor::StaticEffectDiscoveryError> {
-        if let Some(error) = &self.text_change_error {
+        if let Some(error) = self.text_change_error() {
             return Err(crate::static_ability_processor::StaticEffectDiscoveryError::TextChangeDomain(error.clone()));
         }
-        if let Some(detail)=self.numeric_choice_error {
+        if let Some(detail) = self.numeric_choice_error() {
             return Err(crate::static_ability_processor::StaticEffectDiscoveryError::NumericChoiceEvidence{detail});
         }
-        if let Some((resource, value)) = self.numeric_range_error {
+        if let Some((resource, value)) = self.numeric_range_error() {
             Err(
                 crate::static_ability_processor::StaticEffectDiscoveryError::ScalarRange {
                     resource,
@@ -2647,6 +2808,31 @@ pub(crate) fn merge_characteristic_subtype(subtypes:&mut SharedVec<Subtype>,inco
             if !a.families().eq(merged.families()) {subtypes[index]=Subtype::Custom(merged);}
         }
     }else{subtypes.push(incoming);}
+}
+
+pub(crate) fn merge_characteristic_subtypes_batch(
+    subtypes: &mut SharedVec<Subtype>,
+    incoming: impl IntoIterator<Item = Subtype>,
+) {
+    let mut index_by_subtype: rustc_hash::FxHashMap<Subtype, usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(subtypes.len(), Default::default());
+    for (idx, &st) in subtypes.iter().enumerate() {
+        index_by_subtype.entry(st).or_insert(idx);
+    }
+    for st in incoming {
+        if let Some(&index) = index_by_subtype.get(&st) {
+            if let (Subtype::Custom(a), Subtype::Custom(b)) = (subtypes[index], st) {
+                let merged = a.union_associations(b);
+                if !a.families().eq(merged.families()) {
+                    subtypes[index] = Subtype::Custom(merged);
+                }
+            }
+        } else {
+            let idx = subtypes.len();
+            subtypes.push(st);
+            index_by_subtype.insert(st, idx);
+        }
+    }
 }
 
 pub(crate) fn set_creature_types_from(
@@ -2863,6 +3049,7 @@ impl<'game> CharacteristicCalculationGuard<'game> {
     ) -> Self {
         let key = CharacteristicCalculationKey::new(game, object_id);
         let stamp = bump_characteristic_context_revision();
+        bump_nested_context_epoch();
         let first_entry = IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
             let mut calculations = calculations.borrow_mut();
             let entries = calculations.entry(key).or_default();
@@ -2890,6 +3077,7 @@ impl<'game> CharacteristicCalculationGuard<'game> {
                 .and_then(|entries| entries.last_mut())
             {
                 *entry = (bump_characteristic_context_revision(), chars.clone());
+                bump_nested_context_epoch();
             }
         });
     }
@@ -2931,25 +3119,34 @@ impl Drop for CharacteristicCalculationGuard<'_> {
                     // may be mutated (or its address reused) from here on.
                     NESTED_EFFECT_REGENERATIONS.with(|memo| {
                         memo.borrow_mut()
-                            .retain(|(context, _)| context.game != self.key.game);
+                            .retain(|context, _| context.game != self.key.game);
+                    });
+                    BOARD_CHARACTERISTICS_MEMO.with(|memo| {
+                        memo.borrow_mut()
+                            .retain(|(game, _, _), _| *game != self.key.game);
                     });
                 }
             }
         });
         bump_characteristic_context_revision();
+        bump_nested_context_epoch();
     }
 }
 
 /// Everything a nested regeneration of the continuous effects can observe
 /// besides the (immutably borrowed) game: the layer views of calculations in
 /// progress and the condition/duration re-entry guards.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct NestedRegenerationContext {
     game: usize,
     effects_revision: u64,
-    characteristics: Vec<(ObjectId, u64)>,
-    conditions: Vec<(ObjectId, Option<ObjectId>, usize)>,
-    durations: Vec<u64>,
+    epoch: u64,
+}
+
+#[derive(Default)]
+struct NestedMemoBucket {
+    effects: Option<(Arc<Vec<ContinuousEffect>>, bool)>,
+    chars: rustc_hash::FxHashMap<ObjectId, (Option<Arc<CalculatedCharacteristics>>, bool)>,
 }
 
 thread_local! {
@@ -2958,53 +3155,73 @@ thread_local! {
     /// (delirium) reads each graveyard card while the state is dirty, and each
     /// read regenerated every effect in the same context. Cleared when the
     /// game's outermost calculation finishes.
-    static NESTED_EFFECT_REGENERATIONS: RefCell<Vec<(NestedRegenerationContext, NestedResult)>> =
-        const { RefCell::new(Vec::new()) };
+    static NESTED_EFFECT_REGENERATIONS: RefCell<rustc_hash::FxHashMap<NestedRegenerationContext, NestedMemoBucket>> =
+        RefCell::new(rustc_hash::FxHashMap::default());
+    static BOARD_CHARACTERISTICS_MEMO: RefCell<
+        rustc_hash::FxHashMap<(usize, u64, u64), rustc_hash::FxHashMap<ObjectId, Arc<CalculatedCharacteristics>>>,
+    > = RefCell::new(rustc_hash::FxHashMap::default());
 }
 
-#[derive(Clone)]
-enum NestedResult {
-    Effects(Arc<Vec<ContinuousEffect>>, bool),
-    Characteristics(ObjectId, Option<Arc<CalculatedCharacteristics>>, bool),
+pub(crate) fn board_characteristics_memo_get_or_insert(
+    game: &crate::game_state::GameState,
+    object_id: ObjectId,
+    calculate_board: impl FnOnce() -> HashMap<ObjectId, CalculatedCharacteristics>,
+) -> Option<Arc<CalculatedCharacteristics>> {
+    let address = std::ptr::from_ref(game) as usize;
+    let active = IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
+        games.borrow().iter().any(|(addr, _)| *addr == address)
+    });
+    if !active {
+        return None;
+    }
+    let key = (
+        address,
+        game.effect_store.continuous_effects.revision(),
+        PREDICATE_CONTEXT_EPOCH.with(std::cell::Cell::get),
+    );
+    if let Some(hit) = BOARD_CHARACTERISTICS_MEMO.with(|memo| {
+        memo.borrow()
+            .get(&key)
+            .and_then(|board| board.get(&object_id).cloned())
+    }) {
+        return Some(hit);
+    }
+    let board = calculate_board();
+    if board.is_empty() {
+        return None;
+    }
+    let requested = board.get(&object_id).cloned().map(Arc::new);
+    BOARD_CHARACTERISTICS_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let entry = memo.entry(key).or_default();
+        for (id, chars) in board {
+            let val = if id == object_id {
+                requested.clone()
+            } else {
+                Some(Arc::new(chars))
+            };
+            if let Some(arc) = val {
+                entry.entry(id).or_insert(arc);
+            }
+        }
+    });
+    requested
 }
 
 pub(crate) fn nested_regeneration_context(
     game: &crate::game_state::GameState,
 ) -> Option<NestedRegenerationContext> {
     let address = std::ptr::from_ref(game) as usize;
-    let mut characteristics = IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
-        calculations
-            .borrow()
-            .iter()
-            .filter(|(key, _)| key.game == address)
-            .flat_map(|(key, entries)| entries.iter().map(|(stamp, _)| (key.object_id, *stamp)))
-            .collect::<Vec<_>>()
+    let active = IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
+        games.borrow().iter().any(|(addr, _)| *addr == address)
     });
-    if characteristics.is_empty() {
+    if !active {
         return None;
     }
-    characteristics.sort_unstable();
-    let conditions = IN_PROGRESS_CONDITION_PREDICATES.with(|in_progress| {
-        in_progress
-            .borrow()
-            .iter()
-            .map(|(source, recipient, condition)| (*source, *recipient, *condition as usize))
-            .collect()
-    });
-    let mut durations = IN_PROGRESS_DURATION_PREDICATES.with(|in_progress| {
-        in_progress
-            .borrow()
-            .iter()
-            .map(|id| id.0)
-            .collect::<Vec<_>>()
-    });
-    durations.sort_unstable();
     Some(NestedRegenerationContext {
         game: address,
         effects_revision: game.effect_store.continuous_effects.revision(),
-        characteristics,
-        conditions,
-        durations,
+        epoch: NESTED_CONTEXT_EPOCH.with(std::cell::Cell::get),
     })
 }
 
@@ -3014,21 +3231,26 @@ pub(crate) fn regenerate_in_context(
     context: NestedRegenerationContext,
     regenerate: impl FnOnce() -> Vec<ContinuousEffect>,
 ) -> Arc<Vec<ContinuousEffect>> {
-    let cached = find_nested_result(&context, |result| match result {
-        NestedResult::Effects(effects, provisional) => Some((Arc::clone(effects), *provisional)),
-        NestedResult::Characteristics(..) => None,
+    let cached = NESTED_EFFECT_REGENERATIONS.with(|memo| {
+        memo.borrow()
+            .get(&context)
+            .and_then(|bucket| bucket.effects.as_ref())
+            .map(|(effects, provisional)| (Arc::clone(effects), *provisional))
     });
-    if let Some(effects) = cached {
+    if let Some((effects, provisional)) = cached {
+        if provisional {
+            CONDITION_REENTRY_FALLBACKS.with(|count| count.set(count.get().wrapping_add(1)));
+        }
         return effects;
     }
     let before = CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get);
     let effects = Arc::new(regenerate());
     let provisional = CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get) != before;
     NESTED_EFFECT_REGENERATIONS.with(|memo| {
-        memo.borrow_mut().push((
-            context,
-            NestedResult::Effects(Arc::clone(&effects), provisional),
-        ));
+        memo.borrow_mut()
+            .entry(context)
+            .or_default()
+            .effects = Some((Arc::clone(&effects), provisional));
     });
     effects
 }
@@ -3040,23 +3262,27 @@ pub(crate) fn characteristics_in_context(
     object_id: ObjectId,
     calculate: impl FnOnce() -> Option<CalculatedCharacteristics>,
 ) -> Option<Arc<CalculatedCharacteristics>> {
-    let cached = find_nested_result(&context, |result| match result {
-        NestedResult::Characteristics(id, chars, provisional) if *id == object_id => {
-            Some((chars.clone(), *provisional))
-        }
-        _ => None,
+    let cached = NESTED_EFFECT_REGENERATIONS.with(|memo| {
+        memo.borrow()
+            .get(&context)
+            .and_then(|bucket| bucket.chars.get(&object_id))
+            .map(|(chars, provisional)| (chars.clone(), *provisional))
     });
-    if let Some(chars) = cached {
+    if let Some((chars, provisional)) = cached {
+        if provisional {
+            CONDITION_REENTRY_FALLBACKS.with(|count| count.set(count.get().wrapping_add(1)));
+        }
         return chars;
     }
     let before = CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get);
     let chars = calculate().map(Arc::new);
     let provisional = CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get) != before;
     NESTED_EFFECT_REGENERATIONS.with(|memo| {
-        memo.borrow_mut().push((
-            context,
-            NestedResult::Characteristics(object_id, chars.clone(), provisional),
-        ));
+        memo.borrow_mut()
+            .entry(context)
+            .or_default()
+            .chars
+            .insert(object_id, (chars.clone(), provisional));
     });
     chars
 }
@@ -3069,13 +3295,16 @@ pub(crate) fn board_characteristics_in_context(
     object_id: ObjectId,
     calculate_board: impl FnOnce() -> HashMap<ObjectId, CalculatedCharacteristics>,
 ) -> Option<Arc<CalculatedCharacteristics>> {
-    let cached = find_nested_result(&context, |result| match result {
-        NestedResult::Characteristics(id, chars, provisional) if *id == object_id => {
-            Some((chars.clone(), *provisional))
-        }
-        _ => None,
+    let cached = NESTED_EFFECT_REGENERATIONS.with(|memo| {
+        memo.borrow()
+            .get(&context)
+            .and_then(|bucket| bucket.chars.get(&object_id))
+            .map(|(chars, provisional)| (chars.clone(), *provisional))
     });
-    if let Some(chars) = cached {
+    if let Some((chars, provisional)) = cached {
+        if provisional {
+            CONDITION_REENTRY_FALLBACKS.with(|count| count.set(count.get().wrapping_add(1)));
+        }
         return chars;
     }
     let before = CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get);
@@ -3084,37 +3313,17 @@ pub(crate) fn board_characteristics_in_context(
     let requested = board.get(&object_id).cloned().map(Arc::new);
     NESTED_EFFECT_REGENERATIONS.with(|memo| {
         let mut memo = memo.borrow_mut();
+        let bucket = memo.entry(context).or_default();
         for (id, chars) in board {
             let chars = if id == object_id {
                 requested.clone()
             } else {
                 Some(Arc::new(chars))
             };
-            memo.push((
-                context.clone(),
-                NestedResult::Characteristics(id, chars, provisional),
-            ));
+            bucket.chars.insert(id, (chars, provisional));
         }
     });
     requested
-}
-
-/// A hit re-signals any provisional condition fallback its result depended
-/// on, so enclosing calculations still decline to cache what they build.
-fn find_nested_result<T>(
-    context: &NestedRegenerationContext,
-    select: impl Fn(&NestedResult) -> Option<(T, bool)>,
-) -> Option<T> {
-    let (value, provisional) = NESTED_EFFECT_REGENERATIONS.with(|memo| {
-        memo.borrow()
-            .iter()
-            .filter(|(candidate, _)| candidate == context)
-            .find_map(|(_, result)| select(result))
-    })?;
-    if provisional {
-        CONDITION_REENTRY_FALLBACKS.with(|count| count.set(count.get().wrapping_add(1)));
-    }
-    Some(value)
 }
 
 /// Recursive snapshots may be returned to their own calculation, but cannot
@@ -3141,6 +3350,20 @@ pub(crate) fn in_progress_controller(
     let key = CharacteristicCalculationKey::new(game, object_id);
     IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
         calculations.borrow().get(&key)?.last().map(|(_, chars)| chars.controller)
+    })
+}
+
+pub(crate) fn with_in_progress_characteristics<R>(
+    game: &crate::game_state::GameState,
+    object_id: ObjectId,
+    f: impl FnOnce(&CalculatedCharacteristics) -> R,
+) -> Option<R> {
+    let key = CharacteristicCalculationKey::new(game, object_id);
+    IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
+        calculations
+            .borrow()
+            .get(&key)
+            .and_then(|entries| entries.last().map(|(_, chars)| f(chars)))
     })
 }
 
@@ -3235,8 +3458,8 @@ thread_local! {
     /// new allocation first (`Arc::make_mut` with a weak handle outstanding),
     /// so an entry always describes the object found at its address.
     static OBJECT_TEXT_BOX_CHARACTERISTICS: std::cell::RefCell<
-        HashMap<usize, (std::sync::Weak<Object>, CalculatedCharacteristics)>,
-    > = std::cell::RefCell::new(HashMap::new());
+        FxMap<usize, (std::sync::Weak<Object>, CalculatedCharacteristics)>,
+    > = std::cell::RefCell::new(FxMap::default());
 }
 
 const OBJECT_TEXT_BOX_MEMO_LIMIT: usize = 8192;
@@ -3244,8 +3467,8 @@ const OBJECT_TEXT_BOX_MEMO_LIMIT: usize = 8192;
 thread_local! {
     /// Whether an object's printed ability list holds a static ability, by
     /// shared allocation as `OBJECT_TEXT_BOX_CHARACTERISTICS`.
-    static OBJECT_PRINTED_STATIC: std::cell::RefCell<HashMap<usize, (std::sync::Weak<Object>, bool)>> =
-        std::cell::RefCell::new(HashMap::new());
+    static OBJECT_PRINTED_STATIC: std::cell::RefCell<FxMap<usize, (std::sync::Weak<Object>, bool)>> =
+        std::cell::RefCell::new(FxMap::default());
 }
 
 /// Whether the ability list an untouched card has (`unmodified_ability_occurrences`)
@@ -3310,8 +3533,8 @@ thread_local! {
     /// An object's printed ability list, by shared allocation as
     /// `OBJECT_TEXT_BOX_CHARACTERISTICS`.
     static OBJECT_PRINTED_ABILITIES: std::cell::RefCell<
-        HashMap<usize, (std::sync::Weak<Object>, Arc<Vec<crate::ability::Ability>>)>,
-    > = std::cell::RefCell::new(HashMap::new());
+        FxMap<usize, (std::sync::Weak<Object>, Arc<Vec<crate::ability::Ability>>)>,
+    > = std::cell::RefCell::new(FxMap::default());
 }
 
 /// `unmodified_ability_occurrences(object, current_turn).shared()`. An object
@@ -3406,7 +3629,8 @@ pub(crate) fn is_inert_hidden_card(
         && !object.counters.has_ability_occurrences()
         && object.temporary_static_ability_grants.iter().next().is_none()
         && !game.is_face_down(object.id)
-        && game.characteristicless_face_down_characteristics(object.id).is_none()
+        && ((object.zone != Zone::Hand && game.conspiracy.is_none())
+            || game.characteristicless_face_down_characteristics(object.id).is_none())
         && !shared_printed_abilities_include_static(object, game)
         && {
             let objects = game.objects_map();
@@ -3471,8 +3695,6 @@ fn object_text_box_characteristics(object: &Object) -> CalculatedCharacteristics
     let mut chars = CalculatedCharacteristics {
         copy_values: Some(copy_values),
         has_copy_overlay: false,
-        alternate_name: object.split_other_half_name().map(str::to_string),
-        name_set_timestamp: None,
         name: object.name.clone(),
         mana_cost: object
             .split_combined_mana_cost()
@@ -3493,22 +3715,23 @@ fn object_text_box_characteristics(object: &Object) -> CalculatedCharacteristics
             || object.subtypes.clone(),
             |combined| combined.subtypes.clone(),
         ),
-        world_supertype_since: supertypes.contains(&Supertype::World).then_some(0),
         supertypes,
         colors: split_combined.map_or_else(|| object.copiable_colors(), |combined| object.copiable_colors().union(combined.other_half_colors)),
         loyalty: object.base_loyalty,
         defense: object.base_defense,
         abilities: abilities.clone().into(),
         spell_effect: Arc::new(crate::snapshot::SpellProgramState::from_option(object.spell_effect_owned())),
-        text_changes: Vec::new(),
         static_abilities: extract_static_abilities(&abilities).into(),
-        numeric_range_error: None,
-                numeric_choice_error: None,
-        text_change_error: None,
-        ability_gain_prohibitions: Vec::new(),
         aura_attach_filter: object.aura_attach_filter_owned(),
         controller: object.initial_controller,
+        rare: RareCharacteristics::from_split_and_world(
+            object.split_other_half_name(),
+            None,
+        ),
     };
+    if chars.supertypes.contains(&Supertype::World) {
+        chars.set_world_supertype_since(Some(0));
+    }
     chars.abilities.bind_host(object.id);
     chars.record_base_pt();
     chars
@@ -3642,7 +3865,7 @@ fn apply_copy_effect_exceptions(
         .or_else(|| name_override.clone())
     {
         chars.name = name.clone().into();
-        chars.alternate_name = None;
+        chars.set_alternate_name(None);
     }
     for supertype in add_supertypes {
         if !chars.supertypes.contains(supertype) {
@@ -3698,12 +3921,12 @@ fn copy_characteristics_from_copiable_values(
     chars.has_copy_overlay = origin.is_some();
     chars.copy_values = Some(Arc::new(retained_values));
     chars.name = values.name.clone().into();
-    chars.alternate_name = None;
+    chars.set_alternate_name(None);
     chars.mana_cost = values.mana_cost.clone().map(Into::into);
     chars.linked_face_mana_value = None;
     chars.compiled_card_text = values.compiled_card_text.clone().into();
     chars.spell_effect = Arc::new(values.spell_effect.clone());
-    chars.text_changes.clear();
+    chars.clear_text_changes();
     chars.ability_labels = values.ability_labels.clone().into();
     chars.power = values.power;
     chars.toughness = values.toughness;
@@ -3802,11 +4025,11 @@ fn apply_copied_room_door_layer(
         (false, false) => clear_locked_room_text(chars),
         (true, false) => {
             chars.name = first_name.into();
-            chars.alternate_name = None;
+            chars.set_alternate_name(None);
         }
         (false, true) => {
             chars.name = second_name.into();
-            chars.alternate_name = None;
+            chars.set_alternate_name(None);
             chars.mana_cost = second.mana_cost.clone().map(Into::into);
             chars.linked_face_mana_value = None;
             chars.colors = second.colors;
@@ -3829,7 +4052,7 @@ fn apply_copied_room_door_layer(
                 room_half_name(&right.name)
             )
             .into();
-            chars.alternate_name = None;
+            chars.set_alternate_name(None);
             let pips = left
                 .mana_cost
                 .iter()
@@ -3861,7 +4084,7 @@ fn apply_copied_room_door_layer(
 
 fn clear_locked_room_text(chars: &mut CalculatedCharacteristics) {
     chars.name = "".into();
-    chars.alternate_name = None;
+    chars.set_alternate_name(None);
     chars.mana_cost = None;
     chars.linked_face_mana_value = None;
     // CR 202.2b: with no mana cost (and no color indicator or CDA), the
@@ -3890,8 +4113,8 @@ pub(crate) fn update_world_supertype_since(
 ) {
     let has_world = chars.supertypes.contains(&Supertype::World);
     match (had_world, has_world) {
-        (false, true) => chars.world_supertype_since = Some(transition_timestamp),
-        (true, false) => chars.world_supertype_since = None,
+        (false, true) => chars.set_world_supertype_since(Some(transition_timestamp)),
+        (true, false) => chars.set_world_supertype_since(None),
         _ => {}
     }
 }
@@ -4322,7 +4545,7 @@ pub(crate) fn off_battlefield_objects_needing_board_pass(
     if baseline_layers.is_empty() {
         return Vec::new();
     }
-    let started = HashSet::new();
+    let started = rustc_hash::FxHashSet::default();
     ids.iter()
         .copied()
         .filter(|id| {
@@ -4360,7 +4583,7 @@ fn calculate_single_with_board_pass(
             for effect in effects {
                 by_layer.entry(effect.modification.layer()).or_default().push(effect);
             }
-            let started = HashSet::new();
+            let started = rustc_hash::FxHashSet::default();
             by_layer.values().any(|layer_effects| {
                 layer_effects_may_reach_object(layer_effects, &started, object, objects)
                     && crate::dependency::needs_baseline_dependency_sort(layer_effects, game)
@@ -4422,7 +4645,8 @@ fn calculate_characteristics_layer_batch_internal(
     use crate::dependency::sort_layer_effects_with_baseline_and_started_groups;
 
     let mut order = Vec::with_capacity(objects.len());
-    let mut seen = HashSet::with_capacity(objects.len());
+    let mut seen: rustc_hash::FxHashSet<ObjectId> = rustc_hash::FxHashSet::default();
+    seen.reserve(objects.len());
     for &id in battlefield {
         if objects.contains_key(&id) && seen.insert(id) {
             order.push(id);
@@ -4433,7 +4657,7 @@ fn calculate_characteristics_layer_batch_internal(
     // layer, so only the requested ones among them are worth computing. Most
     // of a real game's objects are library and hand cards.
     let scope = baseline_scope(effects);
-    let requested: HashSet<_> = ids.iter().copied().collect();
+    let requested: rustc_hash::FxHashSet<ObjectId> = ids.iter().copied().collect();
     let mut remaining: Vec<_> = objects
         .iter()
         .filter(|(id, object)| {
@@ -4444,7 +4668,8 @@ fn calculate_characteristics_layer_batch_internal(
     remaining.sort_unstable();
     order.extend(remaining);
 
-    let mut chars_by_id = HashMap::with_capacity(order.len());
+    let mut chars_by_id: rustc_hash::FxHashMap<ObjectId, CalculatedCharacteristics> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
     let mut guards = Vec::with_capacity(order.len());
     for &id in &order {
         let Some(object) = objects.get(&id) else {
@@ -4455,18 +4680,20 @@ fn calculate_characteristics_layer_batch_internal(
         } else {
             initial_characteristics(object, game.turn.turn_number, Some(game))
         };
-        if chars.world_supertype_since.is_some() {
-            chars.world_supertype_since = game
+        if chars.world_supertype_since().is_some() {
+            let since = game
                 .effect_store
                 .continuous_effects
                 .get_entry_moment(object.id)
                 .or(Some(0));
+            chars.set_world_supertype_since(since);
         }
         guards.push(CharacteristicCalculationGuard::begin(game, id, &chars));
         chars_by_id.insert(id, chars);
     }
 
-    let mut effects_by_layer: HashMap<Layer, Vec<&ContinuousEffect>> = HashMap::with_capacity(effects.len().min(7));
+    let mut effects_by_layer: FxMap<Layer, Vec<&ContinuousEffect>> = FxMap::default();
+    effects_by_layer.reserve(effects.len().min(7));
     for effect in effects {
         effects_by_layer
             .entry(effect.modification.layer())
@@ -4486,21 +4713,18 @@ fn calculate_characteristics_layer_batch_internal(
             guards[index].update(chars);
         }
     };
-    let mut abilities_removed = HashSet::new();
-    let mut started_groups_by_object = HashSet::new();
-    let mut started_groups_for_sort = HashSet::new();
-    let mut ability_counter_state: HashMap<ObjectId, (Vec<(u64, CounterType)>, usize)> = order
+    let mut abilities_removed = rustc_hash::FxHashSet::default();
+    let mut started_groups_by_object = rustc_hash::FxHashSet::default();
+    let mut started_groups_for_sort = rustc_hash::FxHashSet::default();
+    let mut ability_counter_state: rustc_hash::FxHashMap<ObjectId, (Vec<(u64, CounterType)>, usize)> = order
         .iter()
         .filter_map(|id| {
-            objects.get(id).map(|object| {
-                (
-                    *id,
-                    (
-                        ability_counter_timestamps(object, &game.effect_store.continuous_effects),
-                        0,
-                    ),
-                )
-            })
+            let object = objects.get(id)?;
+            if !object.counters.has_ability_occurrences() {
+                return None;
+            }
+            let counters = ability_counter_timestamps(object, &game.effect_store.continuous_effects);
+            (!counters.is_empty()).then_some((*id, (counters, 0)))
         })
         .collect();
 
@@ -4516,8 +4740,12 @@ fn calculate_characteristics_layer_batch_internal(
         if layer == Layer::Text {
             for (idx,&id) in order.iter().enumerate() {
                 if let (Some(object),Some(chars))=(objects.get(&id),chars_by_id.get_mut(&id)) {
+                    let had_err = chars.text_change_error().is_some();
+                    let prev_len = chars.abilities.len();
                     optional_text_fragments::apply_cast_choice(chars,object);
-                    publish_early(idx, chars);
+                    if (!had_err && chars.text_change_error().is_some()) || chars.abilities.len() != prev_len || !chars.text_changes().is_empty() {
+                        publish_early(idx, chars);
+                    }
                 }
             }
         }
@@ -4527,9 +4755,13 @@ fn calculate_characteristics_layer_batch_internal(
                 else {
                     continue;
                 };
+                let prev_len = chars.abilities.len();
+                let prev_static_len = chars.static_abilities.len();
                 add_intrinsic_abilities(chars);
                 game.apply_deploy_creatures_ability_layer(object, chars);
-                publish_early(idx, chars);
+                if chars.abilities.len() != prev_len || chars.static_abilities.len() != prev_static_len {
+                    publish_early(idx, chars);
+                }
             }
         }
         let Some(layer_effects) = effects_by_layer.get(&layer) else {
@@ -4585,13 +4817,28 @@ fn calculate_characteristics_layer_batch_internal(
         };
         let needs_source_tracking =
             layer_needs_source_activity_tracking(layer_effects, effects.iter(), layer);
+        if !needs_source_tracking
+            && (layer != Layer::Ability || ability_counter_state.is_empty())
+            && order.iter().all(|id| {
+                objects.get(id).is_none_or(|obj| {
+                    !layer_effects_may_reach_object(
+                        layer_effects,
+                        &started_groups_for_sort,
+                        obj,
+                        objects,
+                    )
+                })
+            })
+        {
+            continue;
+        }
         let mut source_state = if needs_source_tracking {
             tracked_source_ids_for_layer(layer_effects)
                 .into_iter()
                 .filter_map(|id| chars_by_id.get(&id).cloned().map(|chars| (id, chars)))
                 .collect()
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
 
         let sorted_effects = if needs_baseline_dependency_sort(layer_effects, game) {
@@ -4617,7 +4864,7 @@ fn calculate_characteristics_layer_batch_internal(
             }
             let bound_effect = bind_effect_controller_to_layer_frame(effect, &chars_by_id);
             let effect = bound_effect.as_ref();
-            if layer == Layer::Ability {
+            if layer == Layer::Ability && !ability_counter_state.is_empty() {
                 for (idx, &id) in order.iter().enumerate() {
                     let (Some(object), Some(chars), Some((counters, next_counter))) = (
                         objects.get(&id),
@@ -4626,6 +4873,7 @@ fn calculate_characteristics_layer_batch_internal(
                     ) else {
                         continue;
                     };
+                    let before = *next_counter;
                     if !is_land_type_rules_text_ability_loss(effect) {
                         apply_ability_counters_through(
                             object,
@@ -4635,8 +4883,10 @@ fn calculate_characteristics_layer_batch_internal(
                             Some(effect.timestamp),
                         );
                     }
-                    prune_ability_gain_prohibitions(chars);
-                    guards[idx].update(chars);
+                    if *next_counter != before {
+                        prune_ability_gain_prohibitions(chars);
+                        guards[idx].update(chars);
+                    }
                 }
             }
             if !continuous_effect_duration_is_active(effect, game) {
@@ -4772,11 +5022,12 @@ fn calculate_characteristics_layer_batch_internal(
         }
     }
 
-    if copy_only { return chars_by_id; }
+    if copy_only { return chars_by_id.into_iter().collect(); }
 
-    let mut pending_level_pt: HashMap<ObjectId, (i32, i32, u64)> = HashMap::new();
-    let mut counters_applied_before_switch: std::collections::HashSet<ObjectId> =
-        std::collections::HashSet::new();
+    let mut pending_level_pt: rustc_hash::FxHashMap<ObjectId, (i32, i32, u64)> =
+        rustc_hash::FxHashMap::default();
+    let mut counters_applied_before_switch: rustc_hash::FxHashSet<ObjectId> =
+        rustc_hash::FxHashSet::default();
     for (idx, &id) in order.iter().enumerate() {
         let Some(object) = objects.get(&id) else {
             continue;
@@ -4784,10 +5035,13 @@ fn calculate_characteristics_layer_batch_internal(
         let Some(chars) = chars_by_id.get_mut(&id) else {
             continue;
         };
+        let prev_pt = (chars.power, chars.toughness);
+        let prev_abilities_len = chars.abilities.len();
         fill_missing_creature_pt(chars);
         chars.record_base_pt();
         // CR 711.2b: level P/T is a 7b effect with the leveler's timestamp;
         // it's applied in timestamp order with the other P/T effects below.
+        let mut has_level_pt = false;
         if let Some((lp, lt, grant)) = get_level_ability_pt_with_grant(object, &chars.abilities) {
             let timestamp = game
                 .effect_store
@@ -4796,22 +5050,41 @@ fn calculate_characteristics_layer_batch_internal(
                 .unwrap_or(0)
                 .max(grant.unwrap_or(0));
             pending_level_pt.insert(id, (lp, lt, timestamp));
+            has_level_pt = true;
         }
         apply_level_granted_abilities(object, chars);
         prune_ability_gain_prohibitions(chars);
-        guards[idx].update(chars);
+        if has_level_pt
+            || (chars.power, chars.toughness) != prev_pt
+            || chars.abilities.len() != prev_abilities_len
+        {
+            guards[idx].update(chars);
+        }
     }
 
     if let Some(pt_effects) = effects_by_layer.get(&Layer::PowerToughness) {
         let needs_source_tracking =
             layer_needs_source_activity_tracking(pt_effects, effects.iter(), Layer::PowerToughness);
+        let any_reaches = needs_source_tracking
+            || !pending_level_pt.is_empty()
+            || order.iter().any(|id| {
+                objects.get(id).is_some_and(|obj| {
+                    layer_effects_may_reach_object(
+                        pt_effects,
+                        &started_groups_for_sort,
+                        obj,
+                        objects,
+                    )
+                })
+            });
+        if any_reaches {
         let mut source_state = if needs_source_tracking {
             tracked_source_ids_for_layer(pt_effects)
                 .into_iter()
                 .filter_map(|id| chars_by_id.get(&id).cloned().map(|chars| (id, chars)))
                 .collect()
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
         let sorted_pt = if needs_baseline_dependency_sort(pt_effects, game) {
             let baseline = chars_by_id.clone();
@@ -4893,13 +5166,17 @@ fn calculate_characteristics_layer_batch_internal(
                 if effect.modification.pt_sublayer() == Some(PtSublayer::Switching)
                     && counters_applied_before_switch.insert(*id)
                 {
+                    let mut numeric_range_error = chars.numeric_range_error();
                     apply_counter_modifications(
                         object,
                         game,
                         &mut chars.power,
                         &mut chars.toughness,
-                        &mut chars.numeric_range_error,
+                        &mut numeric_range_error,
                     );
+                    if numeric_range_error.is_some() {
+                        chars.set_numeric_range_error(numeric_range_error);
+                    }
                 }
                 let mut removed = abilities_removed.contains(id);
                 apply_modification_to_chars(
@@ -4930,6 +5207,7 @@ fn calculate_characteristics_layer_batch_internal(
                 }
             }
         }
+        }
     }
 
     // Once all ordered effects have run, the only remaining operations
@@ -4956,13 +5234,17 @@ fn calculate_characteristics_layer_batch_internal(
             if !object.attachments.is_empty() {
                 guards[idx].update(chars);
             }
+            let mut numeric_range_error = chars.numeric_range_error();
             apply_counter_modifications(
                 object,
                 game,
                 &mut chars.power,
                 &mut chars.toughness,
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
             );
+            if numeric_range_error.is_some() {
+                chars.set_numeric_range_error(numeric_range_error);
+            }
         }
         prune_ability_gain_prohibitions(chars);
         // Publish the precondition frame only for an actual static.
@@ -4979,7 +5261,7 @@ fn calculate_characteristics_layer_batch_internal(
     // Return the frames themselves. A typical board pass already has
     // exactly the requested keys, so it needs neither copies nor a new map.
     if chars_by_id.keys().all(|id| requested.contains(id)) {
-        return chars_by_id;
+        return chars_by_id.into_iter().collect();
     }
     let mut calculated = HashMap::with_capacity(requested.len());
     for &id in &requested {
@@ -5238,7 +5520,7 @@ pub(crate) fn copiable_values_with_effects(
         return Some(CopiableValues::from_calculated(&chars));
     }
     let calc_guard = CharacteristicCalculationGuard::begin(game, object.id, &chars);
-    let mut started_groups = HashSet::new();
+    let mut started_groups = rustc_hash::FxHashSet::default();
 
     {
         let needs_source_tracking =
@@ -5271,7 +5553,7 @@ pub(crate) fn copiable_values_with_effects(
                     .expect("tracked sources should exist when source tracking is enabled"),
             )
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
         let sorted_effects = if let Some(baseline) = baseline.as_ref() {
             crate::dependency::sort_layer_effects_with_baseline_and_started_groups(
@@ -5374,14 +5656,15 @@ pub fn text_box_characteristics_with_effects(
     let mut chars = initial_text_box_characteristics(object, Some(game));
     let calc_guard = CharacteristicCalculationGuard::begin(game, object.id, &chars);
 
-    let mut effects_by_layer: HashMap<Layer, Vec<&ContinuousEffect>> = HashMap::with_capacity(3);
+    let mut effects_by_layer: rustc_hash::FxHashMap<Layer, Vec<&ContinuousEffect>> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(3, Default::default());
     for effect in effects {
         let layer = effect.modification.layer();
         if matches!(layer, Layer::Copy | Layer::Control | Layer::Text) {
             effects_by_layer.entry(layer).or_default().push(effect);
         }
     }
-    let mut started_groups = HashSet::new();
+    let mut started_groups = rustc_hash::FxHashSet::default();
 
     for layer in [Layer::Copy, Layer::Control, Layer::Text] {
         if layer == Layer::Text {
@@ -5417,7 +5700,7 @@ pub fn text_box_characteristics_with_effects(
                     .expect("tracked sources should exist when source tracking is enabled"),
             )
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
 
         let sorted_effects = if let Some(baseline) = baseline.as_ref() {
@@ -5495,7 +5778,7 @@ pub fn text_box_characteristics_with_effects(
         }
     }
 
-    if chars.text_change_error.is_some() { return None; }
+    if chars.text_change_error().is_some() { return None; }
     Some(chars)
 }
 
@@ -5623,9 +5906,9 @@ fn apply_text_box_modification_to_chars(
             chars.static_abilities = extract_static_abilities(&chars.abilities).into();
         }
         Modification::SetName(name) => {
-            chars.name_set_timestamp = Some(effect.timestamp);
+            chars.set_name_set_timestamp(Some(effect.timestamp));
             chars.name = name.clone().into();
-            chars.alternate_name = None;
+            chars.set_alternate_name(None);
         }
         Modification::InsertNameWords {
             words,
@@ -5657,12 +5940,13 @@ fn calculate_with_layers_direct_internal(
     use crate::dependency::sort_layer_effects_with_baseline_and_started_groups;
 
     let mut chars = initial_characteristics(object, game.turn.turn_number, Some(game));
-    if chars.world_supertype_since.is_some() {
-        chars.world_supertype_since = game
+    if chars.world_supertype_since().is_some() {
+        let since = game
             .effect_store
             .continuous_effects
             .get_entry_moment(object.id)
             .or(Some(0));
+        chars.set_world_supertype_since(since);
     }
     // With no instructions in any layer the intrinsic transformations read
     // only this object and raw designations. Attachments are an exception:
@@ -5676,10 +5960,11 @@ fn calculate_with_layers_direct_internal(
             guard.update(chars);
         }
     };
-    let mut started_groups = HashSet::new();
+    let mut started_groups = rustc_hash::FxHashSet::default();
 
     // Group effects by layer for dependency-aware sorting within each layer
-    let mut effects_by_layer: HashMap<Layer, Vec<&ContinuousEffect>> = HashMap::with_capacity(effects.len().min(7));
+    let mut effects_by_layer: FxMap<Layer, Vec<&ContinuousEffect>> = FxMap::default();
+    effects_by_layer.reserve(effects.len().min(7));
     for effect in effects {
         effects_by_layer
             .entry(effect.modification.layer())
@@ -5777,7 +6062,7 @@ fn calculate_with_layers_direct_internal(
                     .expect("tracked sources should exist when source tracking is enabled"),
             )
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
 
         // Apply dependency-aware sorting within this layer
@@ -5971,7 +6256,7 @@ fn calculate_with_layers_direct_internal(
                     .expect("tracked sources should exist when source tracking is enabled"),
             )
         } else {
-            HashMap::new()
+            rustc_hash::FxHashMap::default()
         };
 
         // Apply dependency-aware sorting within Layer 7 sublayers.
@@ -6068,13 +6353,17 @@ fn calculate_with_layers_direct_internal(
             // the first 7d switch effect.
             if !counters_applied && effect.modification.pt_sublayer() == Some(PtSublayer::Switching)
             {
+                let mut numeric_range_error = chars.numeric_range_error();
                 apply_counter_modifications(
                     object,
                     game,
                     &mut chars.power,
                     &mut chars.toughness,
-                    &mut chars.numeric_range_error,
+                    &mut numeric_range_error,
                 );
+                if numeric_range_error.is_some() {
+                    chars.set_numeric_range_error(numeric_range_error);
+                }
                 counters_applied = true;
             }
             apply_modification_to_chars(
@@ -6104,13 +6393,17 @@ fn calculate_with_layers_direct_internal(
     // Apply counter modifications for Layer 7c (after other 7c effects by
     // timestamp) unless a 7d switch already needed them.
     if !counters_applied {
+        let mut numeric_range_error = chars.numeric_range_error();
         apply_counter_modifications(
             object,
             game,
             &mut chars.power,
             &mut chars.toughness,
-            &mut chars.numeric_range_error,
+            &mut numeric_range_error,
         );
+        if numeric_range_error.is_some() {
+            chars.set_numeric_range_error(numeric_range_error);
+        }
     }
     publish(&chars);
 
@@ -6157,7 +6450,7 @@ fn effect_applies_to_direct(
 
 fn effect_applies_to_direct_or_started(
     effect: &ContinuousEffect,
-    started_groups: &HashSet<ContinuousEffectGroupId>,
+    started_groups: &rustc_hash::FxHashSet<ContinuousEffectGroupId>,
     object: &Object,
     chars: &CalculatedCharacteristics,
     objects: &ObjectMap,
@@ -6186,7 +6479,7 @@ fn effect_applies_to_direct_or_started(
 
 fn continuous_effect_group_started(
     effect: &ContinuousEffect,
-    started_groups: &HashSet<ContinuousEffectGroupId>,
+    started_groups: &rustc_hash::FxHashSet<ContinuousEffectGroupId>,
 ) -> bool {
     effect
         .group
@@ -6196,7 +6489,7 @@ fn continuous_effect_group_started(
 fn continuous_effect_group_started_for_object(
     effect: &ContinuousEffect,
     object_id: ObjectId,
-    started_groups: &HashSet<(ContinuousEffectGroupId, ObjectId)>,
+    started_groups: &rustc_hash::FxHashSet<(ContinuousEffectGroupId, ObjectId)>,
 ) -> bool {
     effect
         .group
@@ -6205,7 +6498,7 @@ fn continuous_effect_group_started_for_object(
 
 fn continuous_effect_group_started_for_any_object(
     effect: &ContinuousEffect,
-    started_groups: &HashSet<(ContinuousEffectGroupId, ObjectId)>,
+    started_groups: &rustc_hash::FxHashSet<(ContinuousEffectGroupId, ObjectId)>,
 ) -> bool {
     effect.group.is_some_and(|group| {
         started_groups
@@ -6216,7 +6509,7 @@ fn continuous_effect_group_started_for_any_object(
 
 fn mark_continuous_effect_group_started(
     effect: &ContinuousEffect,
-    started_groups: &mut HashSet<ContinuousEffectGroupId>,
+    started_groups: &mut rustc_hash::FxHashSet<ContinuousEffectGroupId>,
 ) {
     if let Some(group) = effect.group {
         started_groups.insert(group);
@@ -6375,6 +6668,7 @@ impl ConditionPredicateEvaluationGuard {
                 });
             if !reentered {
                 in_progress.push((source, recipient, condition as *const _));
+                bump_predicate_context_epoch();
             }
             reentered
         });
@@ -6392,6 +6686,7 @@ impl Drop for ConditionPredicateEvaluationGuard {
         IN_PROGRESS_CONDITION_PREDICATES.with(|in_progress| {
             in_progress.borrow_mut().pop();
         });
+        bump_predicate_context_epoch();
     }
 }
 
@@ -6471,7 +6766,7 @@ pub(crate) fn effect_target_definitely_excludes_object(
 /// battlefield, including each delirium creature reading that graveyard.
 fn layer_effects_may_reach_object(
     layer_effects: &[&ContinuousEffect],
-    started_groups: &HashSet<ContinuousEffectGroupId>,
+    started_groups: &rustc_hash::FxHashSet<ContinuousEffectGroupId>,
     object: &Object,
     objects: &ObjectMap,
 ) -> bool {
@@ -6596,8 +6891,8 @@ fn affected_objects_for_effect(
     layer: Layer,
     order: &[ObjectId],
     objects: &ObjectMap,
-    chars_by_id: &HashMap<ObjectId, CalculatedCharacteristics>,
-    started_groups_by_object: &HashSet<(ContinuousEffectGroupId, ObjectId)>,
+    chars_by_id: &rustc_hash::FxHashMap<ObjectId, CalculatedCharacteristics>,
+    started_groups_by_object: &rustc_hash::FxHashSet<(ContinuousEffectGroupId, ObjectId)>,
     condition_active: bool,
     needs_source_tracking: bool,
     source_active: bool,
@@ -7081,11 +7376,20 @@ pub(crate) fn filter_matches_with_characteristics_in_context(
             // too, or this fallback diverges from the layered fast path.
             adjusted_object.abilities = chars.abilities.shared();
 
-            let mut structural_filter = filter.clone();
-            structural_filter.power = None;
-            structural_filter.toughness = None;
-            structural_filter.power_relative_to_source = None;
-            structural_filter.power_toughness_relation = None;
+            let structural_filter: std::borrow::Cow<'_, ObjectFilter> = if filter.power.is_none()
+                && filter.toughness.is_none()
+                && filter.power_relative_to_source.is_none()
+                && filter.power_toughness_relation.is_none()
+            {
+                std::borrow::Cow::Borrowed(filter)
+            } else {
+                let mut cloned = filter.clone();
+                cloned.power = None;
+                cloned.toughness = None;
+                cloned.power_relative_to_source = None;
+                cloned.power_toughness_relation = None;
+                std::borrow::Cow::Owned(cloned)
+            };
 
             if !structural_filter.matches_non_recursive(&adjusted_object, &filter_ctx, game) {
                 return false;
@@ -7432,7 +7736,14 @@ pub(crate) fn filter_requires_layered_clone_fallback_for_dependency(filter: &Obj
     filter_requires_layered_clone_fallback(filter)
 }
 
+#[inline]
 fn filter_requires_layered_clone_fallback(filter: &ObjectFilter) -> bool {
+    filter.layered_clone_fallback_cached(filter_requires_layered_clone_fallback_fields)
+}
+
+fn filter_requires_layered_clone_fallback_fields(
+    filter: &ironsmith_core::filter_model::ObjectFilterFields,
+) -> bool {
     filter.cast_by.is_some()
         || !filter.characteristic_relations.is_empty()
         || filter.cast_this_turn
@@ -7894,22 +8205,22 @@ pub(crate) fn enforce_ability_gain_prohibitions(
     if let Modification::RemoveAbilityGeneric { ability, mode } = modification
         && mode.prohibits_gain()
         && !chars
-            .ability_gain_prohibitions
+            .ability_gain_prohibitions()
             .iter()
             .any(|existing| object_ability_matches_loss(existing, ability))
     {
-        chars.ability_gain_prohibitions.push(ability.clone());
+        chars.rare_mut().ability_gain_prohibitions.push(ability.clone());
     }
 
     prune_ability_gain_prohibitions(chars);
 }
 
 pub(crate) fn prune_ability_gain_prohibitions(chars: &mut CalculatedCharacteristics) {
-    if chars.ability_gain_prohibitions.is_empty() {
+    if chars.ability_gain_prohibitions().is_empty() {
         return;
     }
 
-    let prohibited = chars.ability_gain_prohibitions.clone();
+    let prohibited = chars.ability_gain_prohibitions().to_vec();
     chars.abilities.retain(|candidate| {
         !prohibited
             .iter()
@@ -7971,6 +8282,8 @@ fn apply_modification_to_chars(
     game: &crate::game_state::GameState,
 ) {
     chars.abilities.begin_effect(effect);
+    let mut numeric_range_error = chars.numeric_range_error();
+    let mut numeric_choice_error = chars.numeric_choice_error();
     match &effect.modification {
         Modification::MergeComponent { component, on_top } => {
             apply_merge_component(chars, object, *component, *on_top, effect, game);
@@ -8038,9 +8351,9 @@ fn apply_modification_to_chars(
             chars.static_abilities = extract_static_abilities(&chars.abilities).into();
         }
         Modification::SetName(name) => {
-            chars.name_set_timestamp = Some(effect.timestamp);
+            chars.set_name_set_timestamp(Some(effect.timestamp));
             chars.name = name.clone().into();
-            chars.alternate_name = None;
+            chars.set_alternate_name(None);
         }
         Modification::InsertNameWords {
             words,
@@ -8404,8 +8717,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
         }
@@ -8422,8 +8735,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
         }
@@ -8442,8 +8755,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin|&origin.ability),
             ));
             chars.toughness = Some(layer_resolution::resolve_characteristic_value_direct_for_recipient(
@@ -8456,8 +8769,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin|&origin.ability),
             ));
         }
@@ -8474,8 +8787,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
         }
@@ -8490,8 +8803,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
         }
@@ -8510,8 +8823,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
             chars.toughness = Some(layer_resolution::resolve_characteristic_value_direct_for_recipient(
@@ -8524,8 +8837,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             ));
         }
@@ -8535,7 +8848,7 @@ fn apply_modification_to_chars(
             add_pt_checked(
                 &mut chars.power,
                 i128::from(*delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "power",
             );
         }
@@ -8543,7 +8856,7 @@ fn apply_modification_to_chars(
             add_pt_checked(
                 &mut chars.toughness,
                 i128::from(*delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "toughness",
             );
         }
@@ -8554,13 +8867,13 @@ fn apply_modification_to_chars(
             add_pt_checked(
                 &mut chars.power,
                 i128::from(*p_delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "power",
             );
             add_pt_checked(
                 &mut chars.toughness,
                 i128::from(*t_delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "toughness",
             );
         }
@@ -8578,8 +8891,8 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             );
             let t_delta = layer_resolution::resolve_characteristic_value_direct_for_recipient(
@@ -8592,27 +8905,27 @@ fn apply_modification_to_chars(
                 object.id,
                 effect_controller,
                 game,
-                &mut chars.numeric_range_error,
-                &mut chars.numeric_choice_error,
+                &mut numeric_range_error,
+                &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin| &origin.ability),
             );
             add_pt_checked(
                 &mut chars.power,
                 i128::from(p_delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "power",
             );
             add_pt_checked(
                 &mut chars.toughness,
                 i128::from(t_delta),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "toughness",
             );
         }
         Modification::ModifyPowerToughnessByCreatureTypes { power: dp, toughness: dt } => {
             let count = crate::continuous::creature_type_count(&chars.subtypes);
-            add_pt_checked(&mut chars.power, dp.delta(count), &mut chars.numeric_range_error, "power");
-            add_pt_checked(&mut chars.toughness, dt.delta(count), &mut chars.numeric_range_error, "toughness");
+            add_pt_checked(&mut chars.power, dp.delta(count), &mut numeric_range_error, "power");
+            add_pt_checked(&mut chars.toughness, dt.delta(count), &mut numeric_range_error, "toughness");
         }
         Modification::ModifyPowerToughnessByColorCount {
             power_multiplier,
@@ -8622,13 +8935,13 @@ fn apply_modification_to_chars(
             add_pt_checked(
                 &mut chars.power,
                 i128::from(*power_multiplier).saturating_mul(i128::from(color_count)),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "power",
             );
             add_pt_checked(
                 &mut chars.toughness,
                 i128::from(*toughness_multiplier).saturating_mul(i128::from(color_count)),
-                &mut chars.numeric_range_error,
+                &mut numeric_range_error,
                 "toughness",
             );
         }
@@ -8656,7 +8969,7 @@ fn apply_modification_to_chars(
             chars.supertypes.retain(|st| !supertypes.contains(st));
         }
         Modification::AddAllSubtypesOfFamily(family) => {
-            for subtype in game.subtypes_in_family(*family) {merge_characteristic_subtype(&mut chars.subtypes,subtype);}
+            merge_characteristic_subtypes_batch(&mut chars.subtypes, game.subtypes_in_family(*family));
         }
         Modification::RemoveAllSubtypesOfFamily(family) => {
             chars.subtypes.retain(|st| !st.belongs_to_family(*family));
@@ -8667,6 +8980,12 @@ fn apply_modification_to_chars(
         Modification::MakeColorless => {
             chars.colors = ColorSet::new();
         }
+    }
+    if numeric_range_error.is_some() {
+        chars.set_numeric_range_error(numeric_range_error);
+    }
+    if numeric_choice_error.is_some() {
+        chars.set_numeric_choice_error(numeric_choice_error);
     }
     canonicalize_subtype_associations(&mut chars.subtypes,game);
     enforce_ability_gain_prohibitions(chars, &effect.modification);

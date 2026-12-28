@@ -85,7 +85,7 @@ impl<'a, 'game> LayerValueContext<'a, 'game> {
             let mut snapshot = ObjectSnapshot::from_object(object, self.calculation.game);
             if let Some(chars) = in_progress_characteristics(self.calculation.game, object.id) {
                 snapshot.name = chars.name.to_string();
-                snapshot.other_face_name = chars.alternate_name.clone();
+                snapshot.other_face_name = chars.alternate_name().map(str::to_string);
                 snapshot.all_nonlegendary_creature_names =
                     crate::filter::ObjectNames::layered(object, &chars, self.calculation.game).creature_names;
                 snapshot.subtypes = chars.subtypes.to_vec();
@@ -111,7 +111,7 @@ impl<'a, 'game> LayerValueContext<'a, 'game> {
         if characteristics_calculation_in_progress(ctx.game, object.id) {
             return None;
         }
-        let board = board.get_or_insert_with(|| {
+        let calc_board = || {
             // The count's own candidates ride along: cards in a graveyard or
             // in exile otherwise each rebuilt the dependency baseline.
             let mut ids: Vec<ObjectId> = ctx
@@ -135,7 +135,14 @@ impl<'a, 'game> LayerValueContext<'a, 'game> {
                 commanders,
                 ctx.game,
             )
-        });
+        };
+        if board.is_none()
+            && std::ptr::eq(ctx.objects, ctx.game.objects_map())
+            && let Some(hit) = board_characteristics_memo_get_or_insert(ctx.game, object.id, calc_board)
+        {
+            return Some(hit.as_ref().clone());
+        }
+        let board = board.get_or_insert_with(calc_board);
         board.get(&object.id).cloned()
     }
     pub fn count(&self, filter: &ObjectFilter) -> i32 {
@@ -154,37 +161,45 @@ impl<'a, 'game> LayerValueContext<'a, 'game> {
         let mut candidates = Vec::new();
         for_each_filter_candidate(ctx, filter, self.controller, Some(self.source), |object| candidates.push(object.id));
         for_each_filter_candidate(ctx, filter, self.controller, Some(self.source), |object| {
-            let cached = if characteristics_calculation_in_progress(ctx.game, object.id)
-                || !std::ptr::eq(ctx.objects, ctx.game.objects_map())
-            {
-                None
-            } else {
-                ctx.game
-                    .cached_characteristics_for_effects(object.id, effects)
-                    .map(|chars| chars.as_ref().clone())
-            };
-            if let Some(chars) = cached
-                .or_else(|| self.board_candidate(&mut board, object, &candidates))
-                .or_else(|| {
-                calculate_characteristics_with_effects_simple(
-                    object.id,
-                    ctx.objects,
-                    effects,
-                    ctx.battlefield,
-                    commanders,
+            let mut handle_chars = |chars: &CalculatedCharacteristics| {
+                if filter_matches_with_characteristics_in_context(
+                    filter,
+                    object,
+                    chars,
                     ctx.game,
-                )
-            }) && filter_matches_with_characteristics_in_context(
-                filter,
-                object,
-                &chars,
-                ctx.game,
-                &filter_ctx,
-            ) {
-                count = count.saturating_add(1);
-                if set_constrained {
-                    members.push(crate::static_abilities::SetMember::layered(object, &chars));
+                    &filter_ctx,
+                ) {
+                    count = count.saturating_add(1);
+                    if set_constrained {
+                        members.push(crate::static_abilities::SetMember::layered(object, chars));
+                    }
                 }
+            };
+            if characteristics_calculation_in_progress(ctx.game, object.id)
+                && with_in_progress_characteristics(ctx.game, object.id, &mut handle_chars).is_some()
+            {
+                return;
+            }
+            if std::ptr::eq(ctx.objects, ctx.game.objects_map())
+                && let Some(chars) = ctx.game.cached_characteristics_for_effects(object.id, effects)
+            {
+                handle_chars(chars.as_ref());
+                return;
+            }
+            if let Some(chars) = self
+                .board_candidate(&mut board, object, &candidates)
+                .or_else(|| {
+                    calculate_characteristics_with_effects_simple(
+                        object.id,
+                        ctx.objects,
+                        effects,
+                        ctx.battlefield,
+                        commanders,
+                        ctx.game,
+                    )
+                })
+            {
+                handle_chars(&chars);
             }
         });
         if set_constrained {

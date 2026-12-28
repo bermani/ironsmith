@@ -410,7 +410,15 @@ fn source_abilities(
             ).map(|chars| chars.abilities)
                 .unwrap_or_else(|| object.abilities.clone().into())
         }).clone()
-    } else { object.abilities.clone().into() };
+    } else {
+        object
+            .abilities
+            .iter()
+            .filter(|ability| matches!(ability.kind, AbilityKind::Static(_)))
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    };
     if object.zone == Zone::Battlefield
         && let Some(full_text) = full_text_box_abilities(game, object_id, registered_effects, &abilities)
     {
@@ -678,6 +686,16 @@ pub fn generate_continuous_effects_from_static_abilities(
         if object.zone == crate::zone::Zone::Battlefield && game.is_phased_out(object_id) {
             continue;
         }
+        let may_have_static = (object.zone == crate::zone::Zone::Battlefield
+            && (text_box_scope.includes(object_id) || !object.level_granted_abilities().is_empty()))
+            || !object.temporary_static_ability_grants.is_empty()
+            || object
+                .abilities
+                .iter()
+                .any(|ability| matches!(ability.kind, AbilityKind::Static(_)));
+        if !may_have_static {
+            continue;
+        }
         let abilities = source_abilities(
             game,
             object_id,
@@ -730,7 +748,7 @@ pub(crate) fn generate_continuous_effects_from_static_abilities_cached(
     let continuous_effect_revision = game.effect_store.continuous_effects.revision();
     let generation_revision = game.mutation_revision();
     let object_ids = game.object_ids_in_deterministic_order();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = rustc_hash::FxHashSet::default();
     let mut sources = Vec::new();
 
     for object_id in object_ids {
@@ -1118,6 +1136,16 @@ pub(crate) fn try_generate_continuous_effects_and_final_characteristics(
     for object_id in game.object_ids_in_deterministic_order() {
         let Some(object) = game.object(object_id) else { continue; };
         if object.zone == Zone::Battlefield && game.is_phased_out(object_id) { continue; }
+        let may_have_static = (object.zone == Zone::Battlefield
+            && (scope.includes(object_id) || !object.level_granted_abilities().is_empty()))
+            || !object.temporary_static_ability_grants.is_empty()
+            || object
+                .abilities
+                .iter()
+                .any(|ability| matches!(ability.kind, AbilityKind::Static(_)));
+        if !may_have_static {
+            continue;
+        }
         let abilities = source_abilities(game, object_id, &registered, &scope, &mut text_cache);
         // A functioning static that cannot emit effects has no mana-scalar
         // values to validate either (only effect-emitting statics override
@@ -1150,7 +1178,7 @@ pub(crate) fn try_generate_continuous_effects_and_final_characteristics(
     let mut available = registered.clone();
     available.extend(sources.iter().flat_map(|source| source.effects.iter().cloned()));
     validate_static_controller_sources(game, &available)?;
-    let mut emitted = std::collections::HashSet::new();
+    let mut emitted = rustc_hash::FxHashSet::default();
     let mut generated = 0;
     for source in &sources {
         for effect in &source.effects {

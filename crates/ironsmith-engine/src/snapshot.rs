@@ -560,7 +560,7 @@ impl CopiableValues {
             has_additional_casting_cost: chars.copy_values.as_ref().is_some_and(|v| v.has_additional_casting_cost),
             alternative_casts: chars.copy_values.as_ref().map_or_else(Vec::new, |values| values.alternative_casts.clone()),
             optional_costs: chars.copy_values.as_ref().map_or_else(Vec::new, |values| values.optional_costs.clone()),
-            name: retained_copiable_name(&chars.name, chars.alternate_name.as_deref()),
+            name: retained_copiable_name(&chars.name, chars.alternate_name()),
             mana_cost: chars.mana_cost.as_deref().cloned(),
             compiled_card_text: chars.compiled_card_text.to_string(),
             ability_labels: chars.ability_labels.to_vec(),
@@ -1266,7 +1266,7 @@ impl ObjectSnapshot {
             ability_labels: calculated.map_or_else(|| obj.ability_labels.to_vec(), |c| c.ability_labels.to_vec()),
             other_face: obj.other_face,
             other_face_name: match calculated {
-                Some(c) if obj.linked_face_layout == LinkedFaceLayout::Split => c.alternate_name.clone(),
+                Some(c) if obj.linked_face_layout == LinkedFaceLayout::Split => c.alternate_name().map(str::to_string),
                 _ => obj.other_face_name.as_ref().map(|name| name.to_owned_string()),
             },
             linked_face_layout: obj.linked_face_layout,
@@ -1361,7 +1361,7 @@ impl ObjectSnapshot {
             attachments: obj.attachments.clone(),
             all_nonlegendary_creature_names: calculated.map_or_else(
                 || crate::filter::raw_grants_creature_names(obj.id, &obj.attachments, game),
-                |c| crate::filter::grants_creature_names(&obj.attachments, c.name_set_timestamp, game)),
+                |c| crate::filter::grants_creature_names(&obj.attachments, c.name_set_timestamp(), game)),
             attachment_snapshots: Vec::new(),
             related_exiled_cards: if obj.zone == Zone::Battlefield {
                 game.related_exile_relationship_names(obj.id).into_iter().map(|name| {
