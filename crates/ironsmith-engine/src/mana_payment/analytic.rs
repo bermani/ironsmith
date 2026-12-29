@@ -783,7 +783,8 @@ mod tests {
         game.refresh_continuous_state().unwrap();
         let measured = measure_choices(&game, &request);
         let slots =
-            crate::mana::unit_payment_pips(&request.cost, 0, crate::mana::ManaLifePayments::NONE);
+            crate::mana::try_unit_payment_pips(&request.cost, 0, crate::mana::ManaLifePayments::NONE)
+                .unwrap();
         let sequence = solve_assignment(&slots, &measured).unwrap();
         let (preview, steps) = preview_fixed_taps(&game, &request, &sequence, &measured).unwrap();
         let (reference, actual) = replay(&game, &request, &sequence).unwrap();

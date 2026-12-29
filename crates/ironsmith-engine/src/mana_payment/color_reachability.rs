@@ -441,7 +441,9 @@ fn reachable_colors(game: &GameState, request: &ManaPaymentRequest,
 pub(super) fn rules_out_payment(game: &GameState, request: &ManaPaymentRequest,
     view: &DerivedGameView<'_>) -> bool {
     if request.spend_policy != crate::player::ManaSpendPolicy::default() { return false; }
-    let pips = super::planner::mana_payment_expanded_pips(game, request);
+    let Some(pips) = super::planner::try_mana_payment_expanded_pips(game, request) else {
+        return false;
+    };
     let absent = |colors: &[ManaSymbol]| pips.iter().any(|pip| {
         !pip.is_empty() && pip.iter().all(|symbol| match symbol {
             ManaSymbol::White | ManaSymbol::Blue | ManaSymbol::Black | ManaSymbol::Red |

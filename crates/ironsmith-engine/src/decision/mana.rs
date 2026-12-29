@@ -2231,10 +2231,9 @@ where
                         // With multiple X symbols, a partial discount can combine
                         // with spare mana to fund one further increment.
                         if x_reduction % pips != 0 && max < u32::MAX {
-                            let next = mana_cost_with_locked_x_and_generic_reduction(
+                            if let Some(next) = try_mana_cost_with_locked_x_and_generic_reduction(
                                 cost, max + 1, x_reduction,
-                            );
-                            if mana_cost_can_be_paid_by_caster_or_assist_with_view_at_x(
+                            ) && mana_cost_can_be_paid_by_caster_or_assist_with_view_at_x(
                                 hypothetical, player, proposal.id, &next, 0,
                                 &hypothetical_view, Some((&proposal, casting_method)),
                             ) {
@@ -2359,7 +2358,11 @@ where
                     let x_view = DerivedGameView::new(&x_game);
                     if x_value > max_x {
                         let Some(base) = combined_cost else { continue };
-                        let locked = mana_cost_with_locked_x_and_generic_reduction(base, x_value, 0);
+                        let Some(locked) =
+                            try_mana_cost_with_locked_x_and_generic_reduction(base, x_value, 0)
+                        else {
+                            continue;
+                        };
                         if !affordable_with_target_dependent_reduction(
                             &x_game, player, &x_proposal, &locked, casting_method, &x_view,
                         ) {
@@ -4445,30 +4448,179 @@ pub(crate) fn try_mana_cost_with_locked_x_and_generic_reduction(
     x_value: u32,
     reduction: u32,
 ) -> Option<crate::mana::ManaCost> {
-    let x_pip_count = cost
-        .pips()
-        .iter()
-        .filter(|pip| pip.contains(&crate::mana::ManaSymbol::X))
-        .count();
-    if x_pip_count > 0
-        && u64::from(x_value).saturating_mul(x_pip_count as u64)
-            > crate::mana::MAX_EXPANDED_GENERIC_PIPS as u64
-    {
-        return None;
-    }
-    let cost = cost.clone().bind_x_payment_if_unbound(x_value);
-    let mut pips = Vec::new();
+    let mut x_pip_count = 0u64;
+    let mut base_generic = 0u128;
     for pip in cost.pips() {
         if pip
             .iter()
             .any(|symbol| matches!(symbol, crate::mana::ManaSymbol::X))
         {
-            pips.extend(crate::mana::generic_mana_pips(x_value));
+            x_pip_count = x_pip_count.saturating_add(1);
+        } else if let [crate::mana::ManaSymbol::Generic(amount)] = pip.as_slice() {
+            base_generic = base_generic.saturating_add(u128::from(*amount));
+        }
+    }
+    let total_generic =
+        base_generic.saturating_add(u128::from(x_value).saturating_mul(u128::from(x_pip_count)));
+    let net_generic = total_generic.saturating_sub(u128::from(reduction));
+    if net_generic > crate::mana::MAX_EXPANDED_GENERIC_PIPS as u128 {
+        return None;
+    }
+    let cost = cost.clone().bind_x_payment_if_unbound(x_value);
+    if x_pip_count == 0 {
+        return Some(cost.reduce_generic(reduction));
+    }
+    let mut pips = Vec::with_capacity(cost.pips().len());
+    let mut emitted_generic = false;
+    for pip in cost.pips() {
+        let is_x = pip
+            .iter()
+            .any(|symbol| matches!(symbol, crate::mana::ManaSymbol::X));
+        let is_plain_generic = matches!(pip.as_slice(), [crate::mana::ManaSymbol::Generic(_)]);
+        if is_x || is_plain_generic {
+            if !emitted_generic {
+                emitted_generic = true;
+                pips.extend(crate::mana::generic_mana_pips(net_generic as u32));
+            }
         } else {
             pips.push(pip.clone());
         }
     }
-    Some(cost.with_pips(pips).reduce_generic(reduction))
+    Some(cost.with_pips(pips))
+}
+
+pub(crate) fn strip_plain_generic_pips(
+    cost: &crate::mana::ManaCost,
+) -> (crate::mana::ManaCost, u128) {
+    let mut non_generic = Vec::with_capacity(cost.pips().len());
+    let mut generic = 0u128;
+    for pip in cost.pips() {
+        if let [crate::mana::ManaSymbol::Generic(amount)] = pip.as_slice() {
+            generic = generic.saturating_add(u128::from(*amount));
+        } else {
+            non_generic.push(pip.clone());
+        }
+    }
+    if generic == 0 {
+        (cost.clone(), 0)
+    } else {
+        (cost.with_pips(non_generic), generic)
+    }
+}
+
+pub(crate) fn split_cost_generic_debt(
+    cost: &crate::mana::ManaCost,
+    x_value: u32,
+) -> (crate::mana::ManaCost, u128) {
+    let mut x_pip_count = 0u128;
+    let mut generic = 0u128;
+    let mut non_generic = Vec::with_capacity(cost.pips().len());
+    for pip in cost.pips() {
+        if pip
+            .iter()
+            .any(|symbol| matches!(symbol, crate::mana::ManaSymbol::X))
+        {
+            x_pip_count = x_pip_count.saturating_add(1);
+        } else if let [crate::mana::ManaSymbol::Generic(amount)] = pip.as_slice() {
+            generic = generic.saturating_add(u128::from(*amount));
+        } else {
+            non_generic.push(pip.clone());
+        }
+    }
+    let debt = generic.saturating_add(u128::from(x_value).saturating_mul(x_pip_count));
+    let bound = cost.clone().bind_x_payment_if_unbound(x_value);
+    (bound.with_pips(non_generic), debt)
+}
+
+pub(crate) fn try_materialize_cost_with_generic_debt(
+    non_generic: &crate::mana::ManaCost,
+    generic_debt: u128,
+) -> Option<crate::mana::ManaCost> {
+    if generic_debt > crate::mana::MAX_EXPANDED_GENERIC_PIPS as u128 {
+        return None;
+    }
+    if generic_debt == 0 {
+        return Some(non_generic.clone());
+    }
+    let mut pips = Vec::with_capacity(non_generic.pips().len() + 1);
+    pips.extend(crate::mana::generic_mana_pips(generic_debt as u32));
+    pips.extend(non_generic.pips().iter().cloned());
+    Some(non_generic.with_pips(pips))
+}
+
+pub(crate) fn reduce_offering_mana_cost_with_generic_debt(
+    non_generic: &crate::mana::ManaCost,
+    generic_debt: u128,
+    reduction: &crate::mana::ManaCost,
+) -> (crate::mana::ManaCost, u128) {
+    let mut result = non_generic.clone();
+    let mut generic = 0u128;
+    for pip in reduction.pips() {
+        if let Some(ManaSymbol::Generic(amount)) = pip.first() {
+            generic = generic.saturating_add(u128::from(*amount));
+            continue;
+        }
+        if let Some(index) = result
+            .pips()
+            .iter()
+            .position(|candidate| candidate.iter().any(|symbol| pip.contains(symbol)))
+        {
+            let mut remaining = result.pips().to_vec();
+            remaining.remove(index);
+            result = result.with_pips(remaining);
+        } else if pip.iter().any(|symbol| !matches!(symbol, ManaSymbol::X)) {
+            generic = generic.saturating_add(1);
+        }
+    }
+    (result, generic_debt.saturating_sub(generic))
+}
+
+pub(crate) fn reduced_by_mana_cost_options_with_generic_debt(
+    non_generic: &crate::mana::ManaCost,
+    generic_debt: u128,
+    reduction: &crate::mana::ManaCost,
+    spill: bool,
+) -> Vec<(crate::mana::ManaCost, u128)> {
+    let (non_generic_reduction, pure_generic_reduction) = strip_plain_generic_pips(reduction);
+    if non_generic_reduction.pips().is_empty() {
+        return vec![(
+            non_generic.clone(),
+            generic_debt.saturating_sub(pure_generic_reduction),
+        )];
+    }
+    let slack = non_generic_reduction
+        .pips()
+        .iter()
+        .map(|pip| {
+            pip.iter()
+                .map(|symbol| match symbol {
+                    ManaSymbol::Generic(amount) => u128::from(*amount),
+                    ManaSymbol::Snow => 1,
+                    ManaSymbol::X | ManaSymbol::Life(_) => 0,
+                    _ => u128::from(spill),
+                })
+                .max()
+                .unwrap_or(0)
+        })
+        .fold(0u128, u128::saturating_add);
+    let headroom = generic_debt
+        .min(slack)
+        .min(crate::mana::MAX_EXPANDED_GENERIC_PIPS as u128);
+    let with_headroom = non_generic.add_generic(headroom as u32);
+    with_headroom
+        .reduced_by_mana_cost_options_with_spill(&non_generic_reduction, spill)
+        .into_iter()
+        .map(|reduced| {
+            let (stripped, leftover) = strip_plain_generic_pips(&reduced);
+            (
+                stripped,
+                generic_debt
+                    .saturating_sub(headroom)
+                    .saturating_add(leftover)
+                    .saturating_sub(pure_generic_reduction),
+            )
+        })
+        .collect()
 }
 
 pub(crate) fn mana_cost_with_locked_x_and_generic_reduction(
@@ -4706,8 +4858,11 @@ fn caster_or_assist_can_pay(
         .any(|helper| {
             (1..=generic_total).any(|contribution| {
                 if cost.has_x_spending_restriction() || cost.has_waterbend_obligation() {
-                    let remaining =
-                        mana_cost_with_locked_x_and_generic_reduction(cost, x_value, contribution);
+                    let Some(remaining) = try_mana_cost_with_locked_x_and_generic_reduction(
+                        cost, x_value, contribution,
+                    ) else {
+                        return false;
+                    };
                     let completion = crate::mana_payment::ManaPaymentRequest::new(
                         caster,
                         spell_id,
@@ -4736,8 +4891,11 @@ fn caster_or_assist_can_pay(
                 ) {
                     return false;
                 }
-                let caster_cost =
-                    mana_cost_with_locked_x_and_generic_reduction(cost, x_value, contribution);
+                let Some(caster_cost) = try_mana_cost_with_locked_x_and_generic_reduction(
+                    cost, x_value, contribution,
+                ) else {
+                    return false;
+                };
                 mana_cost_can_be_paid_with_view_at_x(game, caster, spell_id, &caster_cost, 0, view)
             })
         })
@@ -7163,6 +7321,54 @@ pub(crate) fn calculate_effective_mana_cost_options_for_payment_from_zone(
     )
 }
 
+pub(crate) fn calculate_effective_mana_cost_options_with_locked_x_for_payment_from_zone(
+    game: &GameState,
+    player: PlayerId,
+    spell: &crate::object::Object,
+    base_cost: &crate::mana::ManaCost,
+    x_value: u32,
+    chosen_targets: &[Target],
+    casting_method: &CastingMethod,
+    cast_from_zone: Zone,
+) -> Vec<(crate::mana::ManaCost, u128)> {
+    let view = DerivedGameView::new(game);
+    let totals = collect_total_spell_cost_modifiers(
+        game,
+        player,
+        spell,
+        chosen_targets.len(),
+        chosen_targets,
+        casting_method,
+        Some(cast_from_zone),
+        &view,
+    );
+    let base_cost = with_spell_mana_spending_rules(game, player, spell, base_cost);
+    let (stripped_base, initial_generic) = split_cost_generic_debt(&base_cost, x_value);
+    let mut options = Vec::new();
+    for (current_cost, mut generic_debt) in
+        totals.apply_options_with_generic_debt(&stripped_base, initial_generic)
+    {
+        let current_cost = apply_payment_reason_mana_adjustments(
+            game,
+            player,
+            Some(spell.id),
+            &current_cost,
+            crate::costs::PaymentReason::CastSpell,
+        );
+        if let Some(minimum) = view.minimum_spell_mana_for_payer(Some(player)) {
+            let current_mv = u128::from(current_cost.mana_value()).saturating_add(generic_debt);
+            if current_mv < u128::from(minimum) {
+                generic_debt = generic_debt.saturating_add(u128::from(minimum) - current_mv);
+            }
+        }
+        let cost = with_source_generic_tap_payment(game, player, spell, current_cost, false);
+        if !options.contains(&(cost.clone(), generic_debt)) {
+            options.push((cost, generic_debt));
+        }
+    }
+    options
+}
+
 pub(crate) fn spell_total_mana_option_is_payable(
     game: &GameState, player: PlayerId, spell: &crate::object::Object,
     casting_method: &CastingMethod, cost: &crate::mana::ManaCost,
@@ -7276,18 +7482,16 @@ pub(crate) fn calculate_effective_mana_cost_with_targets_internal(
     )).cloned().or_else(|| options.first().cloned()).unwrap_or_else(|| base_cost.clone())
 }
 
-pub(crate) fn calculate_effective_mana_cost_options_with_targets_internal(
+fn collect_total_spell_cost_modifiers(
     game: &GameState,
     player: PlayerId,
     spell: &crate::object::Object,
-    base_cost: &crate::mana::ManaCost,
     chosen_target_count: usize,
     chosen_targets: &[Target],
-    preview_resource_reductions: bool,
     casting_method: &CastingMethod,
     cast_from_zone: Option<Zone>,
     view: &DerivedGameView<'_>,
-) -> Vec<crate::mana::ManaCost> {
+) -> SpellCostModifierTotals {
     // CR 601.2f: gather every increase and reduction first (affinity, the
     // spell's own modifiers, and battlefield modifiers such as Sphere of
     // Resistance), then add all increases before subtracting reductions, so
@@ -7338,6 +7542,31 @@ pub(crate) fn calculate_effective_mana_cost_options_with_targets_internal(
         cast_from_zone,
         view,
     ));
+    totals
+}
+
+pub(crate) fn calculate_effective_mana_cost_options_with_targets_internal(
+    game: &GameState,
+    player: PlayerId,
+    spell: &crate::object::Object,
+    base_cost: &crate::mana::ManaCost,
+    chosen_target_count: usize,
+    chosen_targets: &[Target],
+    preview_resource_reductions: bool,
+    casting_method: &CastingMethod,
+    cast_from_zone: Option<Zone>,
+    view: &DerivedGameView<'_>,
+) -> Vec<crate::mana::ManaCost> {
+    let totals = collect_total_spell_cost_modifiers(
+        game,
+        player,
+        spell,
+        chosen_target_count,
+        chosen_targets,
+        casting_method,
+        cast_from_zone,
+        view,
+    );
     let base_cost = with_spell_mana_spending_rules(game, player, spell, base_cost);
     let mut options = Vec::new();
     for mut current_cost in totals.apply_options(&base_cost) {
@@ -7628,6 +7857,98 @@ impl SpellCostModifierTotals {
         self.total_reduction = self
             .total_reduction
             .saturating_add(i32::try_from(amount).unwrap_or(i32::MAX));
+    }
+
+    /// Apply increases and reductions while keeping generic mana as a scalar
+    /// `u128` debt so huge X announcements can be reduced before bounding.
+    pub(crate) fn apply_options_with_generic_debt(
+        self,
+        cost: &crate::mana::ManaCost,
+        initial_generic: u128,
+    ) -> Vec<(crate::mana::ManaCost, u128)> {
+        use crate::mana::ManaCost;
+        let (inc_non_generic, inc_generic) =
+            strip_plain_generic_pips(&ManaCost::from_pips(self.increase_pips));
+        let increased = if inc_non_generic.is_empty() {
+            cost.clone()
+        } else {
+            add_mana_cost(cost, &inc_non_generic)
+        };
+        let mut debt = initial_generic.saturating_add(inc_generic);
+        if self.total_increase > 0 {
+            debt = debt.saturating_add(self.total_increase as u128);
+        }
+        if self.total_reduction > 0 {
+            debt = debt.saturating_sub(self.total_reduction as u128);
+        }
+        let mut steps = self.mana_reductions;
+        if steps.is_empty() {
+            if !self.reduction_pips.is_empty() {
+                steps.push(ManaReductionStep::Symbols {
+                    cost: ManaCost::from_pips(self.reduction_pips),
+                    spill: false,
+                });
+            }
+            if !self.spilling_reduction_pips.is_empty() {
+                steps.push(ManaReductionStep::Symbols {
+                    cost: ManaCost::from_pips(self.spilling_reduction_pips),
+                    spill: true,
+                });
+            }
+        }
+        if steps.is_empty() || (increased.is_empty() && debt == 0) {
+            return vec![(increased, debt)];
+        }
+        let mut pending = vec![((increased, debt), steps)];
+        let mut visited = Vec::new();
+        let mut completed = Vec::new();
+        while let Some(((cost, debt), remaining)) = pending.pop() {
+            if visited.contains(&(cost.clone(), debt, remaining.clone())) {
+                continue;
+            }
+            visited.push((cost.clone(), debt, remaining.clone()));
+            if remaining.is_empty() || (cost.is_empty() && debt == 0) {
+                if !completed.contains(&(cost.clone(), debt)) {
+                    completed.push((cost, debt));
+                }
+                continue;
+            }
+            for index in 0..remaining.len() {
+                if remaining[..index].contains(&remaining[index]) {
+                    continue;
+                }
+                let options = match &remaining[index] {
+                    ManaReductionStep::OneManaOfAnyColor { generic_fallback } => {
+                        let headroom = if *generic_fallback { debt.min(1) } else { 0 };
+                        cost.add_generic(headroom as u32)
+                            .reduced_by_one_mana_of_any_color_options_with_generic_fallback(
+                                *generic_fallback,
+                            )
+                            .into_iter()
+                            .map(|reduced| {
+                                let (stripped, leftover) = strip_plain_generic_pips(&reduced);
+                                (
+                                    stripped,
+                                    debt.saturating_sub(headroom).saturating_add(leftover),
+                                )
+                            })
+                            .collect()
+                    }
+                    ManaReductionStep::Symbols {
+                        cost: reduction,
+                        spill,
+                    } => reduced_by_mana_cost_options_with_generic_debt(
+                        &cost, debt, reduction, *spill,
+                    ),
+                };
+                let mut rest = remaining.clone();
+                rest.remove(index);
+                for next in options {
+                    pending.push((next, rest.clone()));
+                }
+            }
+        }
+        completed
     }
 
     /// Retain disjunctions between whole costs: WU/WB/UB cannot be encoded

@@ -5065,8 +5065,15 @@ pub(super) fn continue_spell_next_cost_or_finalize(
         if reduction > 0
             && let Some(cost) = pending.mana_cost_to_pay.take()
         {
-            let reduced =
-                crate::decision::mana_cost_with_locked_x_and_generic_reduction(&cost, 0, reduction);
+            let Some(reduced) =
+                crate::decision::try_mana_cost_with_locked_x_and_generic_reduction(&cost, 0, reduction)
+            else {
+                state.rollback_action(game);
+                return Err(GameLoopError::ActionCancelled(format!(
+                    "reduced mana cost exceeds expandable pip limit ({})",
+                    crate::mana::MAX_EXPANDED_GENERIC_PIPS,
+                )));
+            };
             // A payment-linked reduction is still a reduction of the total
             // cost (CR 601.2f), so the minimum-total floor applies afterwards.
             let reduced = crate::decision::apply_minimum_spell_total_mana_with_view(
@@ -6447,51 +6454,140 @@ pub(super) fn continue_to_mana_payment(
                 spell_mana_with_announced_miracle_recipe(game,obj,&pending,&bc)?
             }else{let(base,extras)=spell_mana_with_bound_price_recipes(game,obj,&pending,&bc)?;crate::decision::add_mana_cost(&base,&extras)};
             // CR 107.3a / 601.2f: X has its announced value while the total
-            // cost is determined, so cost reductions reduce it like any other
-            // generic mana and a minimum-cost floor counts it.
+            // cost is determined, so cost increases and reductions apply to
+            // the scalar generic total before enforcing the expandable pip cap.
             let announced_x = pending.x_value.unwrap_or(0);
-            let Some(bc) = crate::decision::try_mana_cost_with_locked_x_and_generic_reduction(
-                &bc,
-                announced_x,
-                0,
-            ) else {
+            let mut overflowed = false;
+            let effective_options = if bc.has_x()
+                || bc.generic_mana_total() > crate::mana::MAX_EXPANDED_GENERIC_PIPS as u32
+            {
+                let view = crate::derived_view::DerivedGameView::new(game);
+                crate::decision::calculate_effective_mana_cost_options_with_locked_x_for_payment_from_zone(
+                    game,
+                    pending.caster,
+                    obj,
+                    &bc,
+                    announced_x,
+                    &pending.chosen_targets,
+                    &pending.casting_method,
+                    pending.from_zone,
+                )
+                .into_iter()
+                .flat_map(|(non_generic, generic_debt)| {
+                    let (non_generic, generic_debt) = pending
+                        .cost_resource_mana_reduction
+                        .as_ref()
+                        .map_or((non_generic.clone(), generic_debt), |reduction| {
+                            crate::decision::reduce_offering_mana_cost_with_generic_debt(
+                                &non_generic,
+                                generic_debt,
+                                reduction,
+                            )
+                        });
+                    let generic_debt =
+                        generic_debt.saturating_sub(u128::from(pending.cost_resource_reduction));
+                    let options = pending.effect_mana_cost_reduction.as_ref().map_or_else(
+                        || vec![(non_generic.clone(), generic_debt)],
+                        |reduction| {
+                            crate::decision::reduced_by_mana_cost_options_with_generic_debt(
+                                &non_generic,
+                                generic_debt,
+                                reduction,
+                                false,
+                            )
+                        },
+                    );
+                    options
+                        .into_iter()
+                        .filter_map(|(non_generic, generic_debt)| {
+                            let Some(effective) =
+                                crate::decision::try_materialize_cost_with_generic_debt(
+                                    &non_generic,
+                                    generic_debt,
+                                )
+                            else {
+                                overflowed = true;
+                                return None;
+                            };
+                            Some(crate::decision::apply_minimum_spell_total_mana_with_view(
+                                &view,
+                                pending.caster,
+                                &effective,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .fold(Vec::new(), |mut options, cost| {
+                    if !options.contains(&cost) {
+                        options.push(cost);
+                    }
+                    options
+                })
+            } else {
+                let options = calculate_effective_mana_cost_options_for_payment_from_zone(
+                    game,
+                    pending.caster,
+                    obj,
+                    &bc,
+                    &pending.chosen_targets,
+                    &pending.casting_method,
+                    pending.from_zone,
+                );
+                let view = crate::derived_view::DerivedGameView::new(game);
+                options
+                    .into_iter()
+                    .flat_map(|effective| {
+                        let effective = pending
+                            .cost_resource_mana_reduction
+                            .as_ref()
+                            .map_or(effective.clone(), |reduction| {
+                                crate::decision::reduce_offering_mana_cost(&effective, reduction)
+                            });
+                        let Some(effective) =
+                            crate::decision::try_mana_cost_with_locked_x_and_generic_reduction(
+                                &effective,
+                                0,
+                                pending.cost_resource_reduction,
+                            )
+                        else {
+                            overflowed = true;
+                            return Vec::new();
+                        };
+                        // CR 601.2f: the resolving effect's own reduction is a cost
+                        // reduction like any other, so it applies before a Trinisphere-style
+                        // minimum rather than after it.
+                        let options = pending.effect_mana_cost_reduction.as_ref().map_or_else(
+                            || vec![effective.clone()],
+                            |reduction| {
+                                effective.reduced_by_mana_cost_options_with_spill(reduction, false)
+                            },
+                        );
+                        options
+                            .into_iter()
+                            .map(|effective| {
+                                crate::decision::apply_minimum_spell_total_mana_with_view(
+                                    &view,
+                                    pending.caster,
+                                    &effective,
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .fold(Vec::new(), |mut options, cost| {
+                        if !options.contains(&cost) {
+                            options.push(cost);
+                        }
+                        options
+                    })
+            };
+            if effective_options.is_empty() && overflowed {
                 state.rollback_action(game);
                 return Err(GameLoopError::ActionCancelled(format!(
                     "announced mana cost with X={announced_x} exceeds expandable pip limit ({})",
                     crate::mana::MAX_EXPANDED_GENERIC_PIPS,
                 )));
-            };
-            let options = calculate_effective_mana_cost_options_for_payment_from_zone(
-                game,
-                pending.caster,
-                obj,
-                &bc,
-                &pending.chosen_targets,
-                &pending.casting_method,
-                pending.from_zone,
-            );
-            options.into_iter().flat_map(|effective| {
-            let effective = pending.cost_resource_mana_reduction.as_ref().map_or(effective.clone(),
-                |reduction| crate::decision::reduce_offering_mana_cost(&effective, reduction));
-            let effective = crate::decision::mana_cost_with_locked_x_and_generic_reduction(
-                &effective,
-                pending.x_value.unwrap_or(0),
-                pending.cost_resource_reduction,
-            );
-            // CR 601.2f: the resolving effect's own reduction is a cost
-            // reduction like any other, so it applies before a Trinisphere-style
-            // minimum rather than after it.
-            let options = pending.effect_mana_cost_reduction.as_ref().map_or_else(
-                || vec![effective.clone()],
-                |reduction| effective.reduced_by_mana_cost_options_with_spill(reduction, false),
-            );
-            options.into_iter().map(|effective| crate::decision::apply_minimum_spell_total_mana_with_view(
-                &crate::derived_view::DerivedGameView::new(game), pending.caster, &effective,
-            )).collect::<Vec<_>>()
-            }).fold(Vec::new(), |mut options, cost| {
-                if !options.contains(&cost) { options.push(cost); }
-                options
-            })
+            }
+            effective_options
         }else{Vec::new()}
     } else {
         Vec::new()

@@ -3822,31 +3822,34 @@ impl GameState {
         &self,
         request: &crate::mana_payment::ManaPaymentRequest,
     ) -> Vec<(Vec<crate::mana::ManaSymbol>, bool)> {
-        let coverage = self.mana_coverage(request);
+        let Some(coverage) = self.try_mana_coverage(request) else {
+            return Vec::new();
+        };
         coverage.pips.into_iter().zip(coverage.owners)
             .map(|(pip, owner)| (pip, owner.is_some()))
             .collect()
     }
 
-    pub(crate) fn mana_coverage<'a>(
+    pub(crate) fn try_mana_coverage<'a>(
         &'a self,
         request: &'a crate::mana_payment::ManaPaymentRequest,
-    ) -> ManaCoverage<'a> {
+    ) -> Option<ManaCoverage<'a>> {
         let no_life = crate::mana::ManaLifePayments::NONE;
-        let mut pips: Vec<_> = Self::expanded_payment_pips(&request.cost, request.x_value, no_life)
-            .into_iter()
-            .flat_map(|pip| {
-                let units = pip
-                    .iter()
-                    .filter_map(|symbol| match symbol {
-                        crate::mana::ManaSymbol::Generic(amount) => Some(*amount as usize),
-                        _ => None,
-                    })
-                    .max()
-                    .unwrap_or(1);
-                std::iter::repeat_n(pip, units)
-            })
-            .collect();
+        let mut pips: Vec<_> =
+            Self::try_expanded_payment_pips(&request.cost, request.x_value, no_life)?
+                .into_iter()
+                .flat_map(|pip| {
+                    let units = pip
+                        .iter()
+                        .filter_map(|symbol| match symbol {
+                            crate::mana::ManaSymbol::Generic(amount) => Some(*amount as usize),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(1);
+                    std::iter::repeat_n(pip, units)
+                })
+                .collect();
         // Prefer covering constrained pips before generic ones. The augmenting
         // matcher still finds maximum coverage across hybrid and restricted mana.
         pips.sort_by_key(|pip| {
@@ -3879,36 +3882,38 @@ impl GameState {
         for unit in units {
             coverage.append(&unit);
         }
-        coverage
+        Some(coverage)
     }
 
     /// Most units one payment of `cost` can spend (at least the
     /// materialization bound, so ordinary pools are offered unit by unit).
     fn payment_unit_bound(cost: &crate::mana::ManaCost, x_value: u32) -> usize {
-        Self::expanded_payment_pips(cost, x_value, crate::mana::ManaLifePayments::NONE)
-            .iter()
-            .map(|pip| {
-                pip.iter()
-                    .filter_map(|symbol| match symbol {
-                        crate::mana::ManaSymbol::Generic(amount) => Some(*amount as usize),
-                        _ => None,
+        Self::try_expanded_payment_pips(cost, x_value, crate::mana::ManaLifePayments::NONE)
+            .map_or(crate::events::mana::MATERIALIZED_MANA_LIMIT, |pips| {
+                pips.iter()
+                    .map(|pip| {
+                        pip.iter()
+                            .filter_map(|symbol| match symbol {
+                                crate::mana::ManaSymbol::Generic(amount) => Some(*amount as usize),
+                                _ => None,
+                            })
+                            .max()
+                            .unwrap_or(1)
                     })
-                    .max()
-                    .unwrap_or(1)
+                    .fold(0usize, usize::saturating_add)
+                    .max(crate::events::mana::MATERIALIZED_MANA_LIMIT)
             })
-            .fold(0usize, usize::saturating_add)
-            .max(crate::events::mana::MATERIALIZED_MANA_LIMIT)
     }
 
-    pub(crate) fn expanded_payment_pips(
+    pub(crate) fn try_expanded_payment_pips(
         cost: &crate::mana::ManaCost,
         x_value: u32,
         life_payments: crate::mana::ManaLifePayments,
-    ) -> Vec<Vec<crate::mana::ManaSymbol>> {
+    ) -> Option<Vec<Vec<crate::mana::ManaSymbol>>> {
         use crate::mana::ManaSymbol;
 
         let mut pips =
-            crate::mana::unit_payment_pips(cost, cost.payment_x_value(x_value), life_payments);
+            crate::mana::try_unit_payment_pips(cost, cost.payment_x_value(x_value), life_payments)?;
         pips.sort_by_key(|pip| {
             if pip.iter().any(|symbol| matches!(symbol, ManaSymbol::Snow)) {
                 0u8
@@ -3933,7 +3938,7 @@ impl GameState {
                 3
             }
         });
-        pips
+        Some(pips)
     }
 
     /// "This mana can't be spent to pay generic mana costs" (Jegantha, the
@@ -4272,10 +4277,10 @@ impl GameState {
         let (allow_life_payment, prefer_life_payment, requested_life_payments) =
             life_options.unwrap_or((true, false, engine_life_payments));
         let life_payments = engine_life_payments.intersect(requested_life_payments);
+        let pips = Self::try_expanded_payment_pips(cost, x_value, life_payments)?;
         let required_symbol = source
             .and_then(|source| self.chosen_color_activation_mana_restriction(source, cost, reason));
         let units = self.payable_mana_units(payer, source, reason, cost, required_symbol, x_value);
-        let pips = Self::expanded_payment_pips(cost, x_value, life_payments);
         let minimum_mana_units = pips
             .iter()
             .filter(|pip| {
@@ -4414,7 +4419,7 @@ impl GameState {
             self.player_mana_life_payments_for_cost(payer, source, reason, cost)
                 .intersect(life_payments)
         };
-        let pips = Self::expanded_payment_pips(cost, x_value, actual_life_payments);
+        let pips = Self::try_expanded_payment_pips(cost, x_value, actual_life_payments)?;
         let (units, plan) = self.mana_payment_plan(
             payer,
             source,

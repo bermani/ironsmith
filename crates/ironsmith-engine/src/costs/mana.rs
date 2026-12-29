@@ -71,7 +71,15 @@ pub(crate) fn pay_mana_cost_with_choices_and_outputs(
             ))
         })?;
         let cost = cost.clone().bind_x_payment_if_unbound(x_value);
-        let cost = cost.with_pips(GameState::expanded_payment_pips(&cost, x_value, crate::mana::ManaLifePayments::NONE));
+        let pips = GameState::try_expanded_payment_pips(
+            &cost,
+            x_value,
+            crate::mana::ManaLifePayments::NONE,
+        )
+        .ok_or_else(|| {
+            CostPaymentError::ExecutionFailed(crate::mana::payment_unit_limit_error(&cost, x_value))
+        })?;
+        let cost = cost.with_pips(pips);
         return crate::mana_payment::pay_mana_interactively_in_context_with_outputs(
             game,
             payer,
@@ -94,7 +102,10 @@ pub(crate) fn pay_mana_cost_with_choices_and_outputs(
     let life_payments = game.player_mana_life_payments_for_cost(payer, source, reason, cost);
     // Expand optional life-for-mana substitutions once. After a player chooses
     // mana for a pip, the solver must not substitute life for that choice.
-    let mut pips = GameState::expanded_payment_pips(cost, x_value, life_payments);
+    let mut pips = GameState::try_expanded_payment_pips(cost, x_value, life_payments)
+        .ok_or_else(|| {
+            CostPaymentError::ExecutionFailed(crate::mana::payment_unit_limit_error(cost, x_value))
+        })?;
     for index in 0..pips.len() {
         if pips[index].len() < 2
             || !pips[index]
@@ -385,15 +396,20 @@ impl CostPayer for ManaPaymentCost {
                     ),
                 )
             })?;
+        let x_value = ctx.x_value.unwrap_or(0);
         let cost = self
             .cost
             .clone()
-            .bind_x_payment_if_unbound(ctx.x_value.unwrap_or(0));
-        let cost = cost.with_pips(GameState::expanded_payment_pips(
+            .bind_x_payment_if_unbound(x_value);
+        let pips = GameState::try_expanded_payment_pips(
             &cost,
-            ctx.x_value.unwrap_or(0),
+            x_value,
             crate::mana::ManaLifePayments::NONE,
-        ));
+        )
+        .ok_or_else(|| {
+            CostPaymentError::ExecutionFailed(crate::mana::payment_unit_limit_error(&cost, x_value))
+        })?;
+        let cost = cost.with_pips(pips);
         let outputs = crate::mana_payment::pay_mana_interactively_in_context_with_outputs(
             game,
             ctx.payer,

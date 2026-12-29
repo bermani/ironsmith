@@ -2830,9 +2830,14 @@ fn can_suspend(game: &GameState, player: PlayerId, card_id: ObjectId) -> Result<
         return Err(ActionError::NoSuchAbility);
     };
     if let Some(minimum) = time.minimum_x() {
-        let cost = crate::mana::ManaCost::from_pips(GameState::expanded_payment_pips(
-            &cost, minimum, crate::mana::ManaLifePayments::NONE,
-        ));
+        let Some(pips) = GameState::try_expanded_payment_pips(
+            &cost,
+            minimum,
+            crate::mana::ManaLifePayments::NONE,
+        ) else {
+            return Err(ActionError::CantPayCost);
+        };
+        let cost = crate::mana::ManaCost::from_pips(pips);
         check_special_action_payment(
             game,
             player,
@@ -5736,13 +5741,20 @@ fn pay_component_without_execution_context_with_outputs(
                         ),
                     )
                 })?;
-            let adjusted_cost =
-                adjusted_cost.bind_x_payment_if_unbound(cost_ctx.x_value.unwrap_or(0));
-            let adjusted_cost = adjusted_cost.with_pips(GameState::expanded_payment_pips(
+            let x_value = cost_ctx.x_value.unwrap_or(0);
+            let adjusted_cost = adjusted_cost.bind_x_payment_if_unbound(x_value);
+            let pips = GameState::try_expanded_payment_pips(
                 &adjusted_cost,
-                cost_ctx.x_value.unwrap_or(0),
+                x_value,
                 crate::mana::ManaLifePayments::NONE,
-            ));
+            )
+            .ok_or_else(|| {
+                CostPaymentError::ExecutionFailed(crate::mana::payment_unit_limit_error(
+                    &adjusted_cost,
+                    x_value,
+                ))
+            })?;
+            let adjusted_cost = adjusted_cost.with_pips(pips);
             return crate::mana_payment::pay_mana_interactively_in_context_with_outputs(
                 game,
                 cost_ctx.payer,

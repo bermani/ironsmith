@@ -534,11 +534,12 @@ fn payment_pips_keep_bound_x_and_stable_payment_order() {
 
     // Payment uses the component's declaration and pays constrained pips first.
     assert_eq!(
-        GameState::expanded_payment_pips(
+        GameState::try_expanded_payment_pips(
             &cost,
             0,
             crate::mana::ManaLifePayments::single(Black, 2),
-        ),
+        )
+        .unwrap(),
         [
             vec![Snow],
             vec![Black, Life(2)],
@@ -549,7 +550,7 @@ fn payment_pips_keep_bound_x_and_stable_payment_order() {
     );
     // The affordability solver supplies its own X and orders the result itself.
     assert_eq!(
-        crate::mana::unit_payment_pips(&cost, 0, crate::mana::ManaLifePayments::NONE),
+        crate::mana::try_unit_payment_pips(&cost, 0, crate::mana::ManaLifePayments::NONE).unwrap(),
         [vec![Black], vec![Generic(2), Red], vec![Snow]],
     );
 }
@@ -1083,5 +1084,411 @@ fn tap_previews_apply_affinity_and_delve_before_assigning_permanents() {
             (1, after_delve.clone())
         );
         assert_eq!(calculate_delve_effective_cost(&cost, 1), after_delve);
+    }
+}
+
+#[test]
+fn try_mana_cost_with_locked_x_reduces_before_cap_and_rejects_unreduced_overflow() {
+    use ManaSymbol::{Black, Generic, Green, Red, X};
+
+    let xg = ManaCost::from_pips(vec![vec![X], vec![Green]])
+        .with_spending_restriction(ironsmith_core::mana::ManaSpendingRestriction::OnX {
+            colors: crate::color::ColorSet::GREEN,
+            maximum_per_color: None,
+        })
+        .combined_with(&ManaCost::new());
+    assert!(xg.x_payment_scope().is_some());
+    assert!(!xg.x_payment_is_bound());
+    let reduced_xg = try_mana_cost_with_locked_x_and_generic_reduction(&xg, 5_000, 5_000)
+        .expect("large X reduced within bound must succeed");
+    assert_eq!(reduced_xg.pips(), &[vec![Green]]);
+    assert!(reduced_xg.contains_x_in_total_cost());
+    assert!(reduced_xg.x_payment_is_bound());
+
+    let x2r = ManaCost::from_pips(vec![vec![X], vec![Generic(2)], vec![Red]]);
+    let reduced_x2r = try_mana_cost_with_locked_x_and_generic_reduction(&x2r, 1_000_000, 1_000_000)
+        .expect("million X reduced to base generic must succeed");
+    assert_eq!(reduced_x2r.generic_mana_total(), 2);
+    assert_eq!(reduced_x2r.pips().last().unwrap().as_slice(), &[Red]);
+
+    let xxr = ManaCost::from_pips(vec![vec![X], vec![X], vec![Red]]);
+    let reduced_xxr = try_mana_cost_with_locked_x_and_generic_reduction(&xxr, 5_000, 9_000)
+        .expect("double X reduced to 1000 generic must succeed");
+    assert_eq!(reduced_xxr.generic_mana_total(), 1_000);
+    assert_eq!(reduced_xxr.pips().last().unwrap().as_slice(), &[Red]);
+
+    let rxb = ManaCost::from_pips(vec![vec![Red], vec![X], vec![Black]]);
+    let reduced_rxb = try_mana_cost_with_locked_x_and_generic_reduction(&rxb, 5_000, 4_998)
+        .expect("non-generic pip order must be preserved");
+    assert_eq!(reduced_rxb.pips(), &[vec![Red], vec![Generic(2)], vec![Black]]);
+
+    let xr = ManaCost::from_pips(vec![vec![X], vec![Red]]);
+    assert!(try_mana_cost_with_locked_x_and_generic_reduction(&xr, u32::MAX, 0).is_none());
+    assert!(try_mana_cost_with_locked_x_and_generic_reduction(&xxr, u32::MAX, u32::MAX).is_none());
+    let x_only = ManaCost::from_pips(vec![vec![X]]);
+    assert!(try_mana_cost_with_locked_x_and_generic_reduction(&x_only, 100_000, 100).is_none());
+
+    let huge_generic = ManaCost::from_pips(vec![vec![Generic(255)]; 17]);
+    assert!(try_mana_cost_with_locked_x_and_generic_reduction(&huge_generic, 0, 0).is_none());
+    let reduced_huge = try_mana_cost_with_locked_x_and_generic_reduction(&huge_generic, 0, 500)
+        .expect("pure generic cost reduced below cap must succeed");
+    assert_eq!(reduced_huge.generic_mana_total(), 17 * 255 - 500);
+
+    // Hybrid {2/R} with huge scalar generic debt and a spilling {R} reduction
+    // preserves both payment branches accurately without expanding generic pips.
+    let hybrid = ManaCost::from_pips(vec![vec![Generic(2), Red]]);
+    let mut branches =
+        reduced_by_mana_cost_options_with_generic_debt(&hybrid, 5_000, &ManaCost::from_symbols(vec![Red]), true);
+    branches.sort_by_key(|(cost, debt)| (cost.to_oracle(), *debt));
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0], (ManaCost::new(), 5_000));
+    assert_eq!(branches[1], (ManaCost::new(), 5_001));
+}
+
+#[test]
+fn overflowed_generic_mana_cost_is_rejected_not_treated_as_free() {
+    use crate::cost::CostPaymentError;
+    use crate::costs::{CostContext, CostPayer, ManaPaymentCost, PaymentReason};
+    use crate::decision::SelectFirstDecisionMaker;
+    use crate::effects::ExecutionError;
+    use crate::mana::ManaLifePayments;
+
+    let mut game = crate::tests::test_helpers::setup_two_player_game();
+    let alice = PlayerId::from_index(0);
+    let source_card = CardBuilder::new(CardId::new(), "Overflow Cost Source")
+        .card_types(vec![CardType::Artifact])
+        .build();
+    let source = game.create_object_from_card(&source_card, alice, Zone::Battlefield);
+    game.player_mut(alice)
+        .unwrap()
+        .mana_pool
+        .add(ManaSymbol::Colorless, 100);
+
+    let overflow_cost = ManaCost::from_pips(crate::mana::generic_mana_pips(
+        crate::mana::MAX_EXPANDED_GENERIC_PIPS as u32 + 1,
+    )
+    .collect());
+    assert!(crate::mana::try_unit_payment_pips(&overflow_cost, 0, ManaLifePayments::NONE).is_none());
+    assert!(GameState::try_expanded_payment_pips(&overflow_cost, 0, ManaLifePayments::NONE).is_none());
+    assert!(!game.can_pay_mana_cost_with_reason(
+        alice,
+        Some(source),
+        &overflow_cost,
+        0,
+        PaymentReason::CastSpell,
+    ));
+
+    let x_cost = ManaCost::from_pips(vec![vec![ManaSymbol::X]]);
+    assert!(crate::mana::try_unit_payment_pips(&x_cost, 5_000, ManaLifePayments::NONE).is_none());
+    assert!(!game.can_pay_mana_cost_with_reason(
+        alice,
+        Some(source),
+        &x_cost,
+        5_000,
+        PaymentReason::CastSpell,
+    ));
+
+    let mut dm = SelectFirstDecisionMaker;
+    let mut ctx = CostContext::new(source, alice, &mut dm).with_reason(PaymentReason::Other);
+    let payer = ManaPaymentCost::new(overflow_cost.clone());
+    assert!(matches!(
+        payer.can_pay(&game, &ctx),
+        Err(CostPaymentError::InsufficientMana)
+    ));
+    assert!(matches!(
+        payer.pay_with_outputs(&mut game, &mut ctx),
+        Err(CostPaymentError::ExecutionFailed(
+            ExecutionError::ResourceLimitExceeded { .. }
+        ))
+    ));
+
+    assert!(matches!(
+        crate::costs::pay_mana_cost_with_choices_and_outputs(
+            &mut game,
+            alice,
+            Some(source),
+            &overflow_cost,
+            0,
+            PaymentReason::Other,
+            &mut dm,
+            None,
+        ),
+        Err(CostPaymentError::InsufficientMana)
+    ));
+
+    let waterbend_x = x_cost.with_waterbend();
+    assert!(matches!(
+        crate::costs::pay_mana_cost_with_choices_and_outputs(
+            &mut game,
+            alice,
+            Some(source),
+            &waterbend_x,
+            5_000,
+            PaymentReason::Other,
+            &mut dm,
+            None,
+        ),
+        Err(CostPaymentError::ExecutionFailed(
+            ExecutionError::ResourceLimitExceeded { .. }
+        ))
+    ));
+}
+
+#[test]
+fn huge_x_spell_with_static_generic_reduction_casts_and_respects_minimum_cost() {
+    use crate::effect::{Effect, Value};
+    use crate::game_loop::{PriorityLoopState, PriorityResponse, apply_priority_response};
+    use crate::game_state::Phase;
+    use crate::static_abilities::StaticAbility;
+    use crate::triggers::TriggerQueue;
+
+    let setup = |with_minimum_floor: bool, floating_colorless: u32| {
+        let mut game = crate::tests::test_helpers::setup_two_player_game();
+        let alice = PlayerId::from_index(0);
+        game.turn.active_player = alice;
+        game.turn.phase = Phase::FirstMain;
+        game.turn.step = None;
+        game.turn.priority_player = Some(alice);
+
+        let reducer = CardDefinitionBuilder::new(CardId::new(), "Counter Reducer")
+            .card_types(vec![CardType::Creature])
+            .with_ability(crate::ability::Ability::static_ability(StaticAbility::new(
+                crate::static_abilities::CostReduction::new(
+                    ObjectFilter::default(),
+                    Value::CountersOnSource(crate::object::CounterType::PlusOnePlusOne),
+                ),
+            )))
+            .build();
+        let reducer_id = game.create_object_from_definition(&reducer, alice, Zone::Battlefield);
+        game.add_counters(
+            reducer_id,
+            crate::object::CounterType::PlusOnePlusOne,
+            5_000,
+        );
+
+        if with_minimum_floor {
+            let floor = CardDefinitionBuilder::new(CardId::new(), "Minimum Cost Floor")
+                .card_types(vec![CardType::Artifact])
+                .with_ability(crate::ability::Ability::static_ability(
+                    StaticAbility::minimum_spell_total_mana(3),
+                ))
+                .build();
+            game.create_object_from_definition(&floor, alice, Zone::Battlefield);
+        }
+
+        let spell = CardDefinitionBuilder::new(CardId::new(), "Reduced Huge X Spell")
+            .mana_cost(ManaCost::from_pips(vec![
+                vec![ManaSymbol::X],
+                vec![ManaSymbol::Green],
+            ]))
+            .card_types(vec![CardType::Sorcery])
+            .with_spell_effect(vec![Effect::gain_life(1)])
+            .build();
+        let spell_id = game.create_object_from_definition(&spell, alice, Zone::Hand);
+
+        game.player_mut(alice)
+            .unwrap()
+            .mana_pool
+            .add(ManaSymbol::Green, 1);
+        if floating_colorless > 0 {
+            game.player_mut(alice)
+                .unwrap()
+                .mana_pool
+                .add(ManaSymbol::Colorless, floating_colorless);
+        }
+        game.refresh_continuous_state().unwrap();
+        (game, alice, spell_id)
+    };
+
+    // Without a minimum-cost floor, X=5000 reduced by 5000 counters costs {G}.
+    let (mut game, alice, spell_id) = setup(false, 0);
+    let mut state = PriorityLoopState::new(game.players_in_game());
+    let mut triggers = TriggerQueue::new();
+    apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::PriorityAction(LegalAction::CastSpell {
+            spell_id,
+            from_zone: Zone::Hand,
+            casting_method: CastingMethod::Normal,
+        }),
+    )
+    .expect("spell cast begins");
+    let progress = apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::XValue(5_000),
+    )
+    .expect("X=5000 reduced by 5000 counters must be payable for {G}");
+    if let GameProgress::NeedsDecisionCtx(crate::decisions::context::DecisionContext::ManaPayment(ctx)) = progress {
+        assert_eq!(ctx.request.cost.pips(), &[vec![ManaSymbol::Green]]);
+        apply_priority_response(
+            &mut game,
+            &mut triggers,
+            &mut state,
+            &PriorityResponse::ManaPaymentPlan(crate::mana_payment::ManaPaymentResponse::Confirm {
+                plan_id: ctx.plan.id,
+                request_hash: ctx.plan.request_hash,
+            }),
+        )
+        .expect("confirming {G} payment places spell on stack");
+    }
+    assert_eq!(game.stack.len(), 1);
+    assert_eq!(game.stack[0].x_value, Some(5_000));
+    assert_eq!(game.player(alice).unwrap().mana_pool.total(), 0);
+
+    // With a minimum total mana floor of 3, X=5000 reduced by 5000 still owes {2}{G}.
+    let (mut game, _alice, spell_id) = setup(true, 0);
+    let mut state = PriorityLoopState::new(game.players_in_game());
+    let mut triggers = TriggerQueue::new();
+    apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::PriorityAction(LegalAction::CastSpell {
+            spell_id,
+            from_zone: Zone::Hand,
+            casting_method: CastingMethod::Normal,
+        }),
+    )
+    .expect("spell cast begins");
+    let progress = apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::XValue(5_000),
+    )
+    .expect("minimum total cost 3 produces an unpayable {2}{G} prompt");
+    match progress {
+        GameProgress::NeedsDecisionCtx(crate::decisions::context::DecisionContext::ManaPayment(ctx)) => {
+            assert!(!ctx.plan.payable);
+            assert_eq!(ctx.request.cost.generic_mana_total(), 2);
+            assert!(ctx.request.cost.contains_x_in_total_cost());
+            assert!(
+                ctx.request
+                    .cost
+                    .pips()
+                    .iter()
+                    .any(|pip| pip.as_slice() == [ManaSymbol::Green])
+            );
+        }
+        other => panic!("expected unpayable {{2}}{{G}} mana payment prompt, got {other:?}"),
+    }
+    assert!(game.stack_is_empty());
+    state.rollback_action(&mut game);
+    assert_eq!(game.object(spell_id).unwrap().zone, Zone::Hand);
+
+    let (mut game, alice, spell_id) = setup(true, 2);
+    let mut state = PriorityLoopState::new(game.players_in_game());
+    let mut triggers = TriggerQueue::new();
+    apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::PriorityAction(LegalAction::CastSpell {
+            spell_id,
+            from_zone: Zone::Hand,
+            casting_method: CastingMethod::Normal,
+        }),
+    )
+    .expect("spell cast begins");
+    let progress = apply_priority_response(
+        &mut game,
+        &mut triggers,
+        &mut state,
+        &PriorityResponse::XValue(5_000),
+    )
+    .expect("{2}{G} satisfies minimum total cost 3 after reduction");
+    if let GameProgress::NeedsDecisionCtx(crate::decisions::context::DecisionContext::ManaPayment(ctx)) = progress {
+        assert!(ctx.plan.payable);
+        assert_eq!(ctx.request.cost.generic_mana_total(), 2);
+        assert!(ctx.request.cost.contains_x_in_total_cost());
+        assert_eq!(
+            ctx.request.cost.pips(),
+            &[
+                vec![ManaSymbol::Green],
+                vec![ManaSymbol::Generic(1)],
+                vec![ManaSymbol::Generic(1)],
+            ]
+        );
+        apply_priority_response(
+            &mut game,
+            &mut triggers,
+            &mut state,
+            &PriorityResponse::ManaPaymentPlan(crate::mana_payment::ManaPaymentResponse::Confirm {
+                plan_id: ctx.plan.id,
+                request_hash: ctx.plan.request_hash,
+            }),
+        )
+        .expect("confirming {2}{G} payment places spell on stack");
+    }
+    assert_eq!(game.stack.len(), 1);
+    assert_eq!(game.stack[0].x_value, Some(5_000));
+    assert_eq!(game.player(alice).unwrap().mana_pool.total(), 0);
+}
+
+#[test]
+fn huge_unreduced_x_spell_cancels_cleanly_without_free_cast() {
+    use crate::effect::{Effect, Value};
+    use crate::game_loop::{
+        GameLoopError, PriorityLoopState, PriorityResponse, apply_priority_response,
+    };
+    use crate::game_state::Phase;
+    use crate::static_abilities::StaticAbility;
+    use crate::triggers::TriggerQueue;
+
+    for announced_x in [100_000u32, u32::MAX] {
+        let mut game = crate::tests::test_helpers::setup_two_player_game();
+        let alice = PlayerId::from_index(0);
+        game.turn.active_player = alice;
+        game.turn.phase = Phase::FirstMain;
+        game.turn.step = None;
+        game.turn.priority_player = Some(alice);
+
+        let reducer = CardDefinitionBuilder::new(CardId::new(), "Small Reducer")
+            .card_types(vec![CardType::Creature])
+            .with_ability(crate::ability::Ability::static_ability(StaticAbility::new(
+                crate::static_abilities::CostReduction::new(
+                    ObjectFilter::default(),
+                    Value::Fixed(100),
+                ),
+            )))
+            .build();
+        game.create_object_from_definition(&reducer, alice, Zone::Battlefield);
+
+        let spell = CardDefinitionBuilder::new(CardId::new(), "Huge Unreduced X Probe")
+            .mana_cost(ManaCost::from_pips(vec![vec![ManaSymbol::X]]))
+            .card_types(vec![CardType::Sorcery])
+            .with_spell_effect(vec![Effect::gain_life(1)])
+            .build();
+        let spell_id = game.create_object_from_definition(&spell, alice, Zone::Hand);
+        game.refresh_continuous_state().unwrap();
+
+        let mut state = PriorityLoopState::new(game.players_in_game());
+        let mut triggers = TriggerQueue::new();
+        apply_priority_response(
+            &mut game,
+            &mut triggers,
+            &mut state,
+            &PriorityResponse::PriorityAction(LegalAction::CastSpell {
+                spell_id,
+                from_zone: Zone::Hand,
+                casting_method: CastingMethod::Normal,
+            }),
+        )
+        .expect("spell cast begins");
+        let err = apply_priority_response(
+            &mut game,
+            &mut triggers,
+            &mut state,
+            &PriorityResponse::XValue(announced_x),
+        )
+        .expect_err("unreduced huge X must cancel cleanly");
+        assert!(matches!(err, GameLoopError::ActionCancelled(_)));
+        assert!(game.stack_is_empty());
+        assert_eq!(game.object(spell_id).unwrap().zone, Zone::Hand);
+        assert!(state.pending_cast.is_none());
     }
 }

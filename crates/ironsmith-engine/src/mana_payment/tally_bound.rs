@@ -314,7 +314,7 @@ fn certain_activation_mana(costs: &[crate::costs::Cost]) -> usize {
 /// `None` when a symbol is outside this model.
 fn demand(game: &GameState, request: &ManaPaymentRequest) -> Option<Vec<u8>> {
     let mut demand = Vec::new();
-    for pip in super::planner::mana_payment_expanded_pips(game, request) {
+    for pip in super::planner::try_mana_payment_expanded_pips(game, request)? {
         if pip.is_empty() {
             continue;
         }

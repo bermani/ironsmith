@@ -41,12 +41,15 @@ pub(crate) fn try_unit_payment_pips(
     Some(pips)
 }
 
-/// Expand a price in printed order using the caller's resolved X and the
-/// symbols the payer may pay with life.
-pub(crate) fn unit_payment_pips(
+/// Typed resource-limit error when expanding generic/X mana pips exceeds
+/// `MAX_EXPANDED_GENERIC_PIPS`.
+pub(crate) fn payment_unit_limit_error(
     cost: &ManaCost,
     x_value: u32,
-    life_payments: ManaLifePayments,
-) -> Vec<Vec<ManaSymbol>> {
-    try_unit_payment_pips(cost, x_value, life_payments).unwrap_or_default()
+) -> crate::effects::ExecutionError {
+    crate::effects::ExecutionError::ResourceLimitExceeded {
+        resource: "mana payment units",
+        requested: u128::from(crate::mana_payment::payment_unit_count(cost, x_value)),
+        maximum: u128::from(MAX_EXPANDED_GENERIC_PIPS as u64),
+    }
 }

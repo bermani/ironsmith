@@ -122,13 +122,20 @@ fn requested_life_payments(
     .intersect(request.life_payments)
 }
 
+pub(crate) fn try_mana_payment_expanded_pips(
+    game: &GameState,
+    request: &ManaPaymentRequest,
+) -> Option<Vec<Vec<ManaSymbol>>> {
+    let life_payments = requested_life_payments(game, request);
+    GameState::try_expanded_payment_pips(&request.cost, request.x_value, life_payments)
+}
+
 /// Expanded, ordered pips shared by allocation IDs and the payment editor.
 pub fn mana_payment_expanded_pips(
     game: &GameState,
     request: &ManaPaymentRequest,
 ) -> Vec<Vec<ManaSymbol>> {
-    let life_payments = requested_life_payments(game, request);
-    GameState::expanded_payment_pips(&request.cost, request.x_value, life_payments)
+    try_mana_payment_expanded_pips(game, request).unwrap_or_default()
 }
 
 /// Individually selectable life alternatives, identified in the expanded cost.
@@ -139,7 +146,8 @@ pub fn mana_payment_life_options(
     if !request.allow_life_payment || request.preferences.prefer_life {
         return Vec::new();
     }
-    mana_payment_expanded_pips(game, request)
+    try_mana_payment_expanded_pips(game, request)
+        .unwrap_or_default()
         .iter()
         .enumerate()
         .filter_map(|(index, pip)| {
@@ -766,7 +774,9 @@ fn useful_manual_mana_abilities_with_resolved(
         }
         return result;
     }
-    let mut coverage = game.mana_coverage(request);
+    let Some(mut coverage) = game.try_mana_coverage(request) else {
+        return result;
+    };
     let before = coverage.count();
     let choices = if simulate_unknown {
         collect_projected_choices(game, &unconstrained, false, &analysis, |choice, p| (choice, p))
@@ -1561,7 +1571,9 @@ fn finite_fixed_production_is_insufficient(
     let Some(player) = game.player(request.payer) else {
         return false;
     };
-    let pips = mana_payment_expanded_pips(game, request);
+    let Some(pips) = try_mana_payment_expanded_pips(game, request) else {
+        return false;
+    };
     if pips
         .iter()
         .flatten()
@@ -2324,7 +2336,10 @@ fn fixed_outputs_cannot_pay_a_pip(game: &GameState, request: &ManaPaymentRequest
         }
     }
     let mut minimum_life = 0u32;
-    for pip in mana_payment_expanded_pips(game, request) {
+    let Some(pips) = try_mana_payment_expanded_pips(game, request) else {
+        return true;
+    };
+    for pip in pips {
         let cheapest = pip
             .iter()
             .filter_map(|required| match required {
@@ -2356,7 +2371,9 @@ fn fixed_outputs_cannot_cover_quantities(game: &GameState, request: &ManaPayment
     if !request.cost.spending_restrictions().is_empty() {
         return false;
     }
-    let pips = mana_payment_expanded_pips(game, request);
+    let Some(pips) = try_mana_payment_expanded_pips(game, request) else {
+        return false;
+    };
     // Snow depends on source provenance. Leave it to the existing conservative
     // type proof and authoritative search until the bound models that provenance.
     if pips
@@ -3627,16 +3644,20 @@ fn alternative_payment_selections(
     request: &ManaPaymentRequest,
 ) -> AlternativeSelectionStream {
     let actual_life_payments = requested_life_payments(game, request);
-    let mut pips =
-        GameState::expanded_payment_pips(&request.cost, request.x_value, actual_life_payments)
-            .into_iter()
-            .enumerate()
-            .map(|(index, alternatives)| PaymentPipSlot {
-                pip: ManaPipId(index as u32),
-                printed_index: index,
-                alternatives,
-            })
-            .collect::<Vec<_>>();
+    let Some(expanded) =
+        GameState::try_expanded_payment_pips(&request.cost, request.x_value, actual_life_payments)
+    else {
+        return AlternativeSelectionStream::only(Vec::new());
+    };
+    let mut pips = expanded
+        .into_iter()
+        .enumerate()
+        .map(|(index, alternatives)| PaymentPipSlot {
+            pip: ManaPipId(index as u32),
+            printed_index: index,
+            alternatives,
+        })
+        .collect::<Vec<_>>();
 
     for required in &request.preferences.required_life_pips {
         let Some(slot) = pips.get_mut(required.0 as usize) else {
@@ -6365,7 +6386,7 @@ mod tests {
             ManaCost::from_pips(vec![vec![Blue, Green], vec![Blue, ManaSymbol::White]]),
         );
         let analysis = super::super::sources::ManaSourceAnalysis::new(&game);
-        let mut coverage = game.mana_coverage(&request);
+        let mut coverage = game.try_mana_coverage(&request).unwrap();
         for (id, expected) in [(green, true), (red, false), (green, true)] {
             let projected = analysis.project(&preview_choice(id, 0)).unwrap();
             assert_eq!(coverage.improves_with(&projected.credits), Some(expected));
