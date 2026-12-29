@@ -3330,3 +3330,76 @@ fn rare_characteristics_lazy_boxing_roundtrip() {
     assert_eq!(boxed.alternate_name.as_deref(), Some("Back"));
     assert_eq!(boxed.world_supertype_since, Some(9));
 }
+
+#[test]
+fn layer_batch_guard_clears_calculation_memos_on_outermost_drop() {
+    let mut game = crate::tests::test_helpers::setup_two_player_game();
+    let alice = PlayerId::from_index(0);
+    let card = CardBuilder::new(CardId::from_raw(9801), "Memo Bear")
+        .card_types(vec![CardType::Creature])
+        .power_toughness(PowerToughness::fixed(2, 2))
+        .build();
+    let id = game.create_object_from_card(&card, alice, Zone::Battlefield);
+    let object = game.object(id).unwrap().clone();
+    let chars = initial_characteristics(&object, game.turn.turn_number, Some(&game));
+    let mut chars_by_id = rustc_hash::FxHashMap::default();
+    chars_by_id.insert(id, chars.clone());
+    let game_addr = std::ptr::from_ref(&game) as usize;
+
+    let memo_counts = |addr: usize| {
+        let board = BOARD_CHARACTERISTICS_MEMO.with(|memo| {
+            memo.borrow().keys().filter(|(g, _, _)| *g == addr).count()
+        });
+        let nested = NESTED_EFFECT_REGENERATIONS.with(|memo| {
+            memo.borrow().keys().filter(|ctx| ctx.game == addr).count()
+        });
+        (board, nested)
+    };
+
+    // Outermost LayerBatchGuard: dropping it must clear both memos.
+    {
+        let _batch = LayerBatchGuard::begin(&game, &[id], &chars_by_id);
+        let ctx = nested_regeneration_context(&game).expect("batch guard marks game active");
+        let _ = regenerate_in_context(ctx, Vec::new);
+        let inserted = board_characteristics_memo_get_or_insert(&game, id, || {
+            let mut map = HashMap::new();
+            map.insert(id, chars.clone());
+            map
+        });
+        assert!(inserted.is_some());
+        assert_eq!(memo_counts(game_addr), (1, 1));
+    }
+    assert_eq!(
+        memo_counts(game_addr),
+        (0, 0),
+        "outermost LayerBatchGuard drop must clear calculation memos"
+    );
+
+    // Nested LayerBatchGuard inside CharacteristicCalculationGuard: dropping the
+    // inner batch must keep memos alive until the outer guard drops.
+    {
+        let _outer = CharacteristicCalculationGuard::begin(&game, id, &chars);
+        let ctx = nested_regeneration_context(&game).expect("outer guard marks game active");
+        let _ = regenerate_in_context(ctx, Vec::new);
+        {
+            let _inner = LayerBatchGuard::begin(&game, &[id], &chars_by_id);
+            let inserted = board_characteristics_memo_get_or_insert(&game, id, || {
+                let mut map = HashMap::new();
+                map.insert(id, chars.clone());
+                map
+            });
+            assert!(inserted.is_some());
+            assert_eq!(memo_counts(game_addr), (1, 1));
+        }
+        assert_eq!(
+            memo_counts(game_addr),
+            (1, 1),
+            "inner LayerBatchGuard drop must preserve enclosing guard memos"
+        );
+    }
+    assert_eq!(
+        memo_counts(game_addr),
+        (0, 0),
+        "outermost CharacteristicCalculationGuard drop must clear calculation memos"
+    );
+}

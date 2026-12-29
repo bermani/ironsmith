@@ -3125,6 +3125,44 @@ impl<'game> LayerBatchGuard<'game> {
     }
 }
 
+fn finish_characteristic_calculations(
+    calculations: &FxMap<CharacteristicCalculationKey, Vec<(u64, CalculatedCharacteristics)>>,
+    game_addr: usize,
+    removed_distinct: usize,
+) {
+    let game_finished = IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
+        let mut games = games.borrow_mut();
+        match games.iter().position(|(address, _)| *address == game_addr) {
+            Some(position) => {
+                if games[position].1 <= removed_distinct {
+                    games.swap_remove(position);
+                    true
+                } else {
+                    games[position].1 -= removed_distinct;
+                    false
+                }
+            }
+            None => true,
+        }
+    });
+    debug_assert_eq!(
+        game_finished,
+        !calculations.keys().any(|key| key.game == game_addr)
+    );
+    if game_finished {
+        // The outermost calculation for this game is over; the game may be
+        // mutated (or its address reused) from here on.
+        NESTED_EFFECT_REGENERATIONS.with(|memo| {
+            memo.borrow_mut()
+                .retain(|context, _| context.game != game_addr);
+        });
+        BOARD_CHARACTERISTICS_MEMO.with(|memo| {
+            memo.borrow_mut()
+                .retain(|(game, _, _), _| *game != game_addr);
+        });
+    }
+}
+
 impl Drop for LayerBatchGuard<'_> {
     fn drop(&mut self) {
         let mut removed_distinct = 0usize;
@@ -3142,20 +3180,12 @@ impl Drop for LayerBatchGuard<'_> {
                     removed_distinct += 1;
                 }
             }
+            if removed_distinct > 0 {
+                finish_characteristic_calculations(&calculations, self.game_addr, removed_distinct);
+            }
         });
-        if removed_distinct > 0 {
-            let game_addr = self.game_addr;
-            IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
-                let mut games = games.borrow_mut();
-                if let Some(index) = games.iter().position(|(address, _)| *address == game_addr) {
-                    if games[index].1 <= removed_distinct {
-                        games.swap_remove(index);
-                    } else {
-                        games[index].1 -= removed_distinct;
-                    }
-                }
-            });
-        }
+        bump_characteristic_context_revision();
+        bump_nested_context_epoch();
     }
 }
 
@@ -3218,37 +3248,7 @@ impl Drop for CharacteristicCalculationGuard<'_> {
             };
             if should_remove {
                 calculations.remove(&self.key);
-                let game_finished = IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
-                    let mut games = games.borrow_mut();
-                    match games.iter().position(|(address, _)| *address == self.key.game) {
-                        Some(position) => {
-                            games[position].1 -= 1;
-                            if games[position].1 == 0 {
-                                games.swap_remove(position);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        None => true,
-                    }
-                });
-                debug_assert_eq!(
-                    game_finished,
-                    !calculations.keys().any(|key| key.game == self.key.game)
-                );
-                if game_finished {
-                    // The outermost calculation for this game is over; the game
-                    // may be mutated (or its address reused) from here on.
-                    NESTED_EFFECT_REGENERATIONS.with(|memo| {
-                        memo.borrow_mut()
-                            .retain(|context, _| context.game != self.key.game);
-                    });
-                    BOARD_CHARACTERISTICS_MEMO.with(|memo| {
-                        memo.borrow_mut()
-                            .retain(|(game, _, _), _| *game != self.key.game);
-                    });
-                }
+                finish_characteristic_calculations(&calculations, self.key.game, 1);
             }
         });
         bump_characteristic_context_revision();
