@@ -1558,7 +1558,10 @@ pub(super) fn resolve_triggered_mana_abilities_with_outputs(
                 decision_maker,
                 trigger_queue,
             ) {
-                let resolved = mandatory_loop.observe_stack_entry(game, &entry);
+                let resolved = mandatory_loop
+                    .observes_resolutions()
+                    .then(|| mandatory_loop.observe_stack_entry(game, &entry))
+                    .flatten();
                 let queued_before_resolution = trigger_queue.entries.len();
                 game.record_trigger_fired(trigger.source, trigger.trigger_identity);
                 outputs.extend(resolve_triggered_stack_entry_immediately_with_outputs(

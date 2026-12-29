@@ -3040,6 +3040,99 @@ pub(crate) fn characteristic_memo_context(game: &crate::game_state::GameState) -
     })
 }
 
+struct LayerBatchGuard<'game> {
+    game_addr: usize,
+    keys: Vec<CharacteristicCalculationKey>,
+    _game: &'game crate::game_state::GameState,
+}
+
+impl<'game> LayerBatchGuard<'game> {
+    fn begin(
+        game: &'game crate::game_state::GameState,
+        order: &[ObjectId],
+        chars_by_id: &rustc_hash::FxHashMap<ObjectId, CalculatedCharacteristics>,
+    ) -> Self {
+        let game_addr = std::ptr::from_ref(game) as usize;
+        let stamp = bump_characteristic_context_revision();
+        bump_nested_context_epoch();
+        let mut keys = Vec::with_capacity(order.len());
+        let mut new_distinct = 0usize;
+        IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
+            let mut calculations = calculations.borrow_mut();
+            for &id in order {
+                let Some(chars) = chars_by_id.get(&id) else {
+                    continue;
+                };
+                let key = CharacteristicCalculationKey::new(game, id);
+                let entries = calculations.entry(key).or_default();
+                entries.push((stamp, chars.clone()));
+                if entries.len() == 1 {
+                    new_distinct += 1;
+                }
+                keys.push(key);
+            }
+        });
+        if new_distinct > 0 {
+            IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
+                let mut games = games.borrow_mut();
+                match games.iter_mut().find(|(address, _)| *address == game_addr) {
+                    Some((_, count)) => *count += new_distinct,
+                    None => games.push((game_addr, new_distinct)),
+                }
+            });
+        }
+        Self { game_addr, keys, _game: game }
+    }
+
+    fn update(&self, idx: usize, chars: &CalculatedCharacteristics) {
+        let key = self.keys[idx];
+        IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
+            if let Some(entry) = calculations
+                .borrow_mut()
+                .get_mut(&key)
+                .and_then(|entries| entries.last_mut())
+            {
+                *entry = (bump_characteristic_context_revision(), chars.clone());
+                bump_nested_context_epoch();
+            }
+        });
+    }
+}
+
+impl Drop for LayerBatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut removed_distinct = 0usize;
+        IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
+            let mut calculations = calculations.borrow_mut();
+            for &key in &self.keys {
+                let should_remove = if let Some(entries) = calculations.get_mut(&key) {
+                    entries.pop();
+                    entries.is_empty()
+                } else {
+                    false
+                };
+                if should_remove {
+                    calculations.remove(&key);
+                    removed_distinct += 1;
+                }
+            }
+        });
+        if removed_distinct > 0 {
+            let game_addr = self.game_addr;
+            IN_PROGRESS_CHARACTERISTIC_GAMES.with(|games| {
+                let mut games = games.borrow_mut();
+                if let Some(index) = games.iter().position(|(address, _)| *address == game_addr) {
+                    if games[index].1 <= removed_distinct {
+                        games.swap_remove(index);
+                    } else {
+                        games[index].1 -= removed_distinct;
+                    }
+                }
+            });
+        }
+    }
+}
+
 struct CharacteristicCalculationGuard<'game> {
     key: CharacteristicCalculationKey,
     _game: &'game crate::game_state::GameState,
@@ -4737,7 +4830,6 @@ fn calculate_characteristics_layer_batch_internal(
 
     let mut chars_by_id: rustc_hash::FxHashMap<ObjectId, CalculatedCharacteristics> =
         rustc_hash::FxHashMap::with_capacity_and_hasher(order.len(), Default::default());
-    let mut guards = Vec::with_capacity(order.len());
     for &id in &order {
         let Some(object) = objects.get(&id) else {
             continue;
@@ -4755,9 +4847,9 @@ fn calculate_characteristics_layer_batch_internal(
                 .or(Some(0));
             chars.set_world_supertype_since(since);
         }
-        guards.push(CharacteristicCalculationGuard::begin(game, id, &chars));
         chars_by_id.insert(id, chars);
     }
+    let guards = LayerBatchGuard::begin(game, &order, &chars_by_id);
 
     let mut effects_by_layer: FxMap<Layer, Vec<&ContinuousEffect>> = FxMap::default();
     effects_by_layer.reserve(effects.len().min(7));
@@ -4777,7 +4869,7 @@ fn calculate_characteristics_layer_batch_internal(
         && chars_by_id.values().all(|chars| !chars.has_copy_overlay);
     let publish_early = |index: usize, chars: &CalculatedCharacteristics| {
         if !defer_publication {
-            guards[index].update(chars);
+            guards.update(index, chars);
         }
     };
     let mut abilities_removed = rustc_hash::FxHashSet::default();
@@ -4984,7 +5076,7 @@ fn calculate_characteristics_layer_batch_internal(
                     }
                     if *next_counter != before {
                         prune_ability_gain_prohibitions(chars);
-                        guards[idx].update(chars);
+                        guards.update(idx, chars);
                     }
                 }
             }
@@ -5068,7 +5160,7 @@ fn calculate_characteristics_layer_batch_internal(
                     started_groups_for_sort.insert(group);
                 }
                 if let Some(chars) = chars_by_id.get(&id) {
-                    guards[idx].update(chars);
+                    guards.update(idx, chars);
                 }
             }
         }
@@ -5109,7 +5201,7 @@ fn calculate_characteristics_layer_batch_internal(
                     );
                 }
                 if may_touch_copy || chars.world_supertype_since() != world_before {
-                    guards[idx].update(chars);
+                    guards.update(idx, chars);
                 }
             }
         } else if layer == Layer::Type {
@@ -5126,7 +5218,7 @@ fn calculate_characteristics_layer_batch_internal(
                 if chars.card_types.len() != prev_types
                     || chars.supertypes.len() != prev_supers
                 {
-                    guards[idx].update(chars);
+                    guards.update(idx, chars);
                 }
             }
         } else if layer == Layer::Ability {
@@ -5147,7 +5239,7 @@ fn calculate_characteristics_layer_batch_internal(
                     || chars.abilities.len() != prev_abilities
                     || chars.static_abilities.len() != prev_statics
                 {
-                    guards[idx].update(chars);
+                    guards.update(idx, chars);
                 }
             }
         }
@@ -5189,7 +5281,7 @@ fn calculate_characteristics_layer_batch_internal(
             || (chars.power, chars.toughness) != prev_pt
             || chars.abilities.len() != prev_abilities_len
         {
-            guards[idx].update(chars);
+            guards.update(idx, chars);
         }
     }
 
@@ -5334,7 +5426,7 @@ fn calculate_characteristics_layer_batch_internal(
                     started_groups_for_sort.insert(group);
                 }
                 if let Some(chars) = chars_by_id.get(&id) {
-                    guards[idx].update(chars);
+                    guards.update(idx, chars);
                 }
             }
         }
@@ -5368,7 +5460,7 @@ fn calculate_characteristics_layer_batch_internal(
         if !counters_applied_before_switch.contains(&id) {
             // Only an attachment (hone) can query another frame here.
             if !object.attachments.is_empty() {
-                guards[idx].update(chars);
+                guards.update(idx, chars);
             }
             let mut numeric_range_error = chars.numeric_range_error();
             apply_counter_modifications(
@@ -5396,7 +5488,7 @@ fn calculate_characteristics_layer_batch_internal(
                 || chars.abilities.len() != prev_abilities
                 || chars.static_abilities.len() != prev_statics)
         {
-            guards[idx].update(chars);
+            guards.update(idx, chars);
         }
     }
     for (idx, &id) in order.iter().enumerate() {
@@ -5416,7 +5508,7 @@ fn calculate_characteristics_layer_batch_internal(
                 || (chars.power, chars.toughness) != prev_pt
                 || chars.static_abilities.len() != prev_statics)
         {
-            guards[idx].update(chars);
+            guards.update(idx, chars);
         }
     }
 

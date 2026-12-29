@@ -453,8 +453,6 @@ impl RawEvent {
 
         thread_local! {
             static INNER_FP: RefCell<rustc_hash::FxHashMap<usize, (Weak<dyn GameEventType>, u64)>> = Default::default();
-            static SRC_SNAP_FP: RefCell<rustc_hash::FxHashMap<usize, (Weak<ObjectSnapshot>, u64)>> = Default::default();
-            static LOOKBACK_FP: RefCell<rustc_hash::FxHashMap<usize, (Weak<Vec<ObjectSnapshot>>, u64)>> = Default::default();
         }
 
         self.kind().hash(hasher);
@@ -473,63 +471,18 @@ impl RawEvent {
             .expect("hash-only formatting is infallible");
 
         if let Some(snapshot) = &self.source_snapshot {
-            let key = Arc::as_ptr(snapshot) as usize;
-            let fp = SRC_SNAP_FP.with(|cache| {
-                cache.borrow().get(&key).and_then(|(weak, fp)| {
-                    weak.upgrade()
-                        .filter(|live| Arc::ptr_eq(live, snapshot))
-                        .map(|_| *fp)
-                })
-            }).unwrap_or_else(|| {
-                let mut inner = DefaultHasher::default();
-                crate::trigger_identity::hash_debug(&mut inner, snapshot.as_ref())
-                    .expect("hash-only formatting is infallible");
-                let fp = inner.finish();
-                SRC_SNAP_FP.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    if cache.len() >= 2048 {
-                        cache.retain(|_, (w, _)| w.strong_count() != 0);
-                        if cache.len() >= 2048 {
-                            cache.clear();
-                        }
-                    }
-                    cache.insert(key, (Arc::downgrade(snapshot), fp));
-                });
-                fp
-            });
             1u8.hash(hasher);
-            fp.hash(hasher);
+            snapshot.fingerprint().hash(hasher);
         } else {
             0u8.hash(hasher);
         }
 
         if !self.lookback_source_snapshots.is_empty() {
-            let key = Arc::as_ptr(&self.lookback_source_snapshots) as usize;
-            let fp = LOOKBACK_FP.with(|cache| {
-                cache.borrow().get(&key).and_then(|(weak, fp)| {
-                    weak.upgrade()
-                        .filter(|live| Arc::ptr_eq(live, &self.lookback_source_snapshots))
-                        .map(|_| *fp)
-                })
-            }).unwrap_or_else(|| {
-                let mut inner = DefaultHasher::default();
-                crate::trigger_identity::hash_debug(&mut inner, self.lookback_source_snapshots.as_ref())
-                    .expect("hash-only formatting is infallible");
-                let fp = inner.finish();
-                LOOKBACK_FP.with(|cache| {
-                    let mut cache = cache.borrow_mut();
-                    if cache.len() >= 1024 {
-                        cache.retain(|_, (w, _)| w.strong_count() != 0);
-                        if cache.len() >= 1024 {
-                            cache.clear();
-                        }
-                    }
-                    cache.insert(key, (Arc::downgrade(&self.lookback_source_snapshots), fp));
-                });
-                fp
-            });
             1u8.hash(hasher);
-            fp.hash(hasher);
+            self.lookback_source_snapshots.len().hash(hasher);
+            for snapshot in self.lookback_source_snapshots.iter() {
+                snapshot.fingerprint().hash(hasher);
+            }
         } else {
             0u8.hash(hasher);
         }

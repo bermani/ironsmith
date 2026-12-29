@@ -1093,7 +1093,7 @@ fn append_cast_actions_from_zone_for_card(
         );
     }
     if from_zone == Zone::Exile
-        && (zone_has_active_grants
+        && ((zone_has_active_grants && view.card_may_have_active_grants_in_zone(player, from_zone, card))
             || game
                 .plotted_cast_permission(card_id, from_zone, player)
                 .is_some())
@@ -1121,7 +1121,9 @@ fn append_cast_actions_from_zone_for_card(
     // Its static permission is absent from the physical front's registry, so
     // the global front-face grant precheck cannot suppress the proposed-face
     // query. That query still proves the selected face's exact permission.
-    if zone_has_active_grants || spell_view_for_split_other_half_cast(game, card).is_some() {
+    let card_may_have_grants =
+        zone_has_active_grants && view.card_may_have_active_grants_in_zone(player, from_zone, card);
+    if card_may_have_grants || spell_view_for_split_other_half_cast(game, card).is_some() {
         append_granted_play_from_actions_for_card(
             game, actions, player, card_id, card, from_zone, view,
         )?;
@@ -1725,6 +1727,9 @@ fn add_exile_cast_actions(
         // the resulting spell has them; test the face that would be cast.
         let inspected_face_up = if game.is_face_down(card_id)
             && game.can_player_look_at_face_down_exiled_card(card_id, player)
+            && (view.card_may_have_active_grants_in_zone(player, Zone::Exile, card)
+                || native_exile_normal_cast_origin(game, player, card_id)
+                || card.alternative_casts.iter().any(|m| m.cast_from_zone() == Zone::Exile))
         {
             game.hypothetical_face_up(card_id)
                 .map_err(crate::effects::ExecutionError::ContinuousDiscovery)?
@@ -2023,21 +2028,39 @@ fn add_battlefield_actions(
                         source: perm_id,
                         ability_index,
                     });
-                } else if can_activate_mana_ability_check_with_view(
-                    game,
-                    player,
-                    perm_id,
-                    ability_index,
-                    ability,
-                    view,
-                    Some(battlefield_ability_ctx),
-                )
-                .is_ok()
-                {
-                    actions.push(LegalAction::ActivateManaAbility {
-                        source: perm_id,
+                } else {
+                    if let crate::ability::AbilityKind::Activated(mana_ability) = &ability.kind
+                        && mana_ability
+                            .mana_cost
+                            .every_branch_requires(crate::costs::Cost::requires_tap)
+                        && (game.is_tapped(perm_id) || !game.can_activate_tap_abilities_of(perm_id))
+                        && (game.effect_store.activation_cost_alternatives.is_empty()
+                            || !crate::activation_cost_alternatives::has_alternative_at(
+                                game,
+                                player,
+                                perm_id,
+                                ability_index,
+                                &mana_ability.mana_cost,
+                            ))
+                    {
+                        continue;
+                    }
+                    if can_activate_mana_ability_check_with_view(
+                        game,
+                        player,
+                        perm_id,
                         ability_index,
-                    });
+                        ability,
+                        view,
+                        Some(battlefield_ability_ctx),
+                    )
+                    .is_ok()
+                    {
+                        actions.push(LegalAction::ActivateManaAbility {
+                            source: perm_id,
+                            ability_index,
+                        });
+                    }
                 }
             }
 
@@ -3653,14 +3676,107 @@ fn activation_precheck_with_policy(
             activated,
         )
         .unwrap_or_else(|| {
-            total_cost_branch_is_payable_with_view(
+            let cache_key = perf_ctx.and_then(|ctx| {
+                if ctx.has_activation_cost_modifiers()
+                    || !game.effect_store.activation_cost_alternatives.is_empty()
+                    || !game.effect_store.cant_effects.cant_be_sacrificed.is_empty()
+                    || !game.effect_store.cant_effects.cant_be_sacrificed_by_cause.is_empty()
+                    || game.has_source_filtered_mana_spend_permission(controller, Some(source))
+                    || activated.mana_cost.dynamic_mana_cost().is_some()
+                    || game.player_cant_sacrifice_object_to_cast_or_activate(controller, source)
+                    || game.is_phased_out(source)
+                {
+                    return None;
+                }
+                let costs = precheck_cost.as_all()?;
+                if costs.is_empty()
+                    || !costs.iter().all(|c| {
+                        c.is_mana_cost()
+                            || c.is_sacrifice_self()
+                            || c.effect_ref().is_some_and(|e| e.0.is_tap_source_cost())
+                    })
+                {
+                    return None;
+                }
+                let obj = game.object(source)?;
+                if obj.zone != Zone::Battlefield
+                    || !obj.counters.is_empty()
+                    || !obj.attachments.is_empty()
+                    || obj.face_down_cast_state.is_some()
+                    || game.has_active_mana_ability_on(source)
+                {
+                    return None;
+                }
+                // Only cache identical-source profiles when tapping/sacrificing
+                // this permanent removes the exact same mana capability.
+                let mana_analysis = view.simple_battlefield_mana_analysis(controller);
+                let mana_indices = mana_analysis.mana_ability_indices_for(source);
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                use std::hash::{Hash, Hasher};
+                controller.hash(&mut h);
+                std::mem::discriminant(&reason).hash(&mut h);
+                precheck_cost.display().hash(&mut h);
+                (obj.kind == crate::object::ObjectKind::Token).hash(&mut h);
+                obj.name.hash(&mut h);
+                source_facts.is_tapped.hash(&mut h);
+                source_facts.is_summoning_sick.hash(&mut h);
+                source_facts.is_creature.hash(&mut h);
+                source_facts.has_haste.hash(&mut h);
+                source_facts.can_activate_tap_abilities.hash(&mut h);
+                if let Some(chars) = view.calculated_characteristics_arc(source) {
+                    chars.card_types.as_slice().hash(&mut h);
+                    chars.subtypes.as_slice().hash(&mut h);
+                    chars.supertypes.as_slice().hash(&mut h);
+                    chars.controller.hash(&mut h);
+                } else {
+                    obj.card_types.as_slice().hash(&mut h);
+                    obj.subtypes.as_slice().hash(&mut h);
+                    obj.supertypes.as_slice().hash(&mut h);
+                }
+                mana_indices.len().hash(&mut h);
+                if !mana_indices.is_empty() {
+                    if crate::mana_payment::has_potential_mana_triggers(game, view) {
+                        return None;
+                    }
+                    let abilities = view.abilities_rc(source);
+                    let slice = abilities.as_deref().unwrap_or(&obj.abilities);
+                    for &idx in mana_indices {
+                        let Some(ab) = slice.get(idx) else {
+                            return None;
+                        };
+                        let crate::ability::AbilityKind::Activated(ma) = &ab.kind else {
+                            return None;
+                        };
+                        if !ma.mana_usage_restrictions.is_empty() {
+                            return None;
+                        }
+                        ma.mana_cost.display().hash(&mut h);
+                        ma.mana_output.hash(&mut h);
+                        ma.has_tap_cost().hash(&mut h);
+                        if ma.mana_output.is_none() {
+                            ma.inferred_mana_symbols(game, source, controller).hash(&mut h);
+                        }
+                    }
+                }
+                Some(h.finish())
+            });
+            if let (Some(ctx), Some(key)) = (perf_ctx, cache_key)
+                && let Some(cached) = ctx.cached_affordability(key)
+            {
+                return cached;
+            }
+            let payable = total_cost_branch_is_payable_with_view(
                 game,
                 controller,
                 source,
                 &precheck_cost,
                 reason,
                 view,
-            )
+            );
+            if let (Some(ctx), Some(key)) = (perf_ctx, cache_key) {
+                ctx.record_affordability(key, payable);
+            }
+            payable
         }) {
             if let Some(perf_ctx) = perf_ctx {
                 perf_ctx.add_precheck_ms(started_at.elapsed_ms());

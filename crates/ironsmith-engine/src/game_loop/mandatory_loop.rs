@@ -239,7 +239,7 @@ fn effect_contains_control_branch(effect: &crate::effect::Effect) -> bool {
 // Pointer identity is only a cache key; the resulting digest hashes every
 // Object field and never contains an address or a process-local revision key.
 thread_local! {
-    static OBJECT_FINGERPRINTS: std::cell::RefCell<std::collections::HashMap<usize,
+    static OBJECT_FINGERPRINTS: std::cell::RefCell<rustc_hash::FxHashMap<usize,
         (std::sync::Weak<crate::object::Object>, u64)>> = Default::default();
 }
 
@@ -311,8 +311,12 @@ fn hash_stack_entry(hasher: &mut DefaultHasher, entry: &StackEntry) {
     entry.chapter_ability_source.hash(hasher);
     entry.battle_defeat_source.hash(hasher);
     entry.source_stable_id.hash(hasher);
-    crate::trigger_identity::hash_debug(hasher, &entry.source_snapshot)
-        .expect("hash-only formatting is infallible");
+    if let Some(snapshot) = &entry.source_snapshot {
+        1u8.hash(hasher);
+        snapshot.fingerprint().hash(hasher);
+    } else {
+        0u8.hash(hasher);
+    }
     entry.source_name.hash(hasher);
     if let Some(event) = &entry.triggering_event {
         1u8.hash(hasher);
@@ -340,8 +344,10 @@ fn hash_stack_entry(hasher: &mut DefaultHasher, entry: &StackEntry) {
         tags.sort_by_key(|(k, _)| k.as_str());
         for (k, v) in tags {
             k.hash(hasher);
-            crate::trigger_identity::hash_debug(hasher, v)
-                .expect("hash-only formatting is infallible");
+            v.len().hash(hasher);
+            for snapshot in v {
+                snapshot.fingerprint().hash(hasher);
+            }
         }
     }
     if !entry.effect_outcomes.is_empty() {

@@ -2066,6 +2066,25 @@ impl<'a> DerivedGameView<'a> {
         has_grants
     }
 
+    pub(crate) fn card_may_have_active_grants_in_zone(
+        &self,
+        player: PlayerId,
+        zone: Zone,
+        card: &crate::object::Object,
+    ) -> bool {
+        self.ensure_memo_context();
+        self.active_grants().iter().any(|grant| {
+            grant.player == player
+                && crate::grant_registry::grant_origin_matches(grant, zone)
+                && grant.target_id.is_none_or(|target_id| {
+                    target_id == card.id
+                        || grant
+                            .target_stable_id
+                            .is_some_and(|sid| sid == card.stable_id)
+                })
+        })
+    }
+
     pub(crate) fn battlefield_spell_cost_modifier_sources(&self) -> Vec<ObjectId> {
         self.ensure_memo_context();
         if let Some(cached) = self

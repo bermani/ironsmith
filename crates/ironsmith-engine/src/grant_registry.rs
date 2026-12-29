@@ -2917,7 +2917,7 @@ impl GrantRegistry {
     }
 }
 
-fn grant_origin_matches(grant: &Grant, card_zone: Zone) -> bool {
+pub(crate) fn grant_origin_matches(grant: &Grant, card_zone: Zone) -> bool {
     match &grant.grantable {
         Grantable::AlternativePrice { origin, .. } => origin.is_none_or(|zone| zone == card_zone),
         _ => grant.zone == card_zone,

@@ -2104,12 +2104,6 @@ impl ManaPaymentPlanner {
                     // This immutable selection already failed its cheap checks.
                     None
                 } else if self.lazy_candidates {
-                    // A sliced existence check takes this too. Replaying one
-                    // assignment costs at most one activation per pip, the
-                    // same work the search's best line spends, and it answers
-                    // without the search's sibling orderings. Skipping it sent
-                    // every priority-analysis affordability query straight to
-                    // the cloning search.
                     super::analytic::try_projected_candidates(game, &payment_request)
                 } else {
                     super::analytic::try_candidates(game, &payment_request)
@@ -4490,7 +4484,18 @@ fn collect_raw_activation_choices_with_view(
                 continue;
             };
             if (request.reserved_tap_sources.contains(&source) && mana_ability.has_tap_cost())
-                || !mana_ability.is_runtime_mana_ability(game, source, request.payer)
+                || (mana_ability
+                    .mana_cost
+                    .every_branch_requires(crate::costs::Cost::requires_tap)
+                    && (game.is_tapped(source) || !game.can_activate_tap_abilities_of(source))
+                    && (game.effect_store.activation_cost_alternatives.is_empty()
+                        || !crate::activation_cost_alternatives::has_alternative_at(
+                            game,
+                            request.payer,
+                            source,
+                            ability_index,
+                            &mana_ability.mana_cost,
+                        )))
                 || crate::special_actions::can_activate_mana_ability_check_for_payment_with_view(
                     game,
                     request.payer,

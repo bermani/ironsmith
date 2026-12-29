@@ -58,7 +58,12 @@ fn non_pt_effects_for_count(
     }
     if effects.iter().any(|e| {
         e.modification.layer() != Layer::PowerToughness
-            && (e.condition.is_some() || effect_target_may_read_pt(&e.applies_to))
+            && (e.condition.as_ref().is_some_and(|c| {
+                crate::dependency::condition_could_be_affected_by(
+                    c,
+                    &Modification::ModifyPower(0),
+                )
+            }) || effect_target_may_read_pt(&e.applies_to))
     }) {
         return None;
     }
