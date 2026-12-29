@@ -2,6 +2,37 @@
 //! operation committed. A suspended operation can be replayed from its input.
 use super::{DecisionMaker, GameResult, GameState, LegalAction, ObjectId, PlayerId, Target};
 use crate::decisions::context::DecisionContext;
+use std::cell::Cell;
+use std::time::Instant;
+
+thread_local! {
+    /// Optional cooperative wall-clock deadline for headless simulation loops.
+    /// `None` (default) imposes zero syscalls and never interrupts gameplay.
+    static TURN_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Set or clear the cooperative mid-turn deadline for the current thread.
+pub fn set_turn_deadline(deadline: Option<Instant>) {
+    TURN_DEADLINE.with(|slot| slot.set(deadline));
+}
+
+/// Returns `true` iff a thread deadline is set and has elapsed.
+#[inline]
+pub fn turn_deadline_exceeded() -> bool {
+    TURN_DEADLINE.with(|slot| match slot.get() {
+        Some(deadline) => Instant::now() >= deadline,
+        None => false,
+    })
+}
+
+#[inline]
+pub(crate) fn check_turn_deadline() -> Result<(), super::GameLoopError> {
+    if turn_deadline_exceeded() {
+        Err(super::GameLoopError::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
 
 /// Prompt captured from the decision service. Some hosts suspend for external
 /// input (for example, opening hidden cards) without a player choice.

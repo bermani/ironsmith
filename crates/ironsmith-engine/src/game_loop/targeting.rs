@@ -1292,6 +1292,9 @@ pub fn drain_pending_trigger_events_with_dm(
     let queue_checkpoint = trigger_queue.clone();
     let mut result=(|| {
         loop {
+            if crate::game_loop::turn_deadline_exceeded() {
+                return Ok(());
+            }
             {
                 let mut context=crate::effects::ExecutionContext::new(crate::ObjectId::from_raw(0),game.turn.active_player,decision_maker);
                 crate::effects::answer_hand_reveal_windows(game,&mut context)?;
@@ -1333,6 +1336,9 @@ fn drain_pending_trigger_events_inner<E>(
 
     let mut one_or_more_zone_changes_seen = HashSet::new();
     loop {
+        if crate::game_loop::turn_deadline_exceeded() {
+            break;
+        }
         let pending_events = game.take_pending_trigger_events();
         if pending_events.is_empty() {
             // CR 610.3c: exile-until durations that ended are returned with

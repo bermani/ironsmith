@@ -2236,6 +2236,9 @@ fn compute_legal_actions_checked(
     game: &GameState,
     player: PlayerId,
 ) -> Result<Vec<LegalAction>, crate::effects::ExecutionError> {
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(Vec::new());
+    }
     let total_started_at = PerfTimer::start();
     let mut perf = ComputeLegalActionsPerfMetrics::default();
     let empty_zone: &[ObjectId] = &[];
@@ -2448,6 +2451,9 @@ fn compute_legal_actions_checked(
     perf.hand_special_actions_ms = hand_special_actions_started_at.elapsed_ms();
     // "You may discard this card any time you could cast an instant."
     for &card_id in hand {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(actions);
+        }
         let action = crate::special_actions::SpecialAction::DiscardFromHand { card_id };
         if crate::special_actions::has_discard_from_hand_special_action(game, card_id)
             && crate::special_actions::can_perform_check(&action, game, player).is_ok()
@@ -2483,6 +2489,9 @@ fn compute_legal_actions_checked(
     }
 
     let graveyard_casts_started_at = PerfTimer::start();
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(actions);
+    }
     add_graveyard_cast_actions(
         game,
         &mut actions,
@@ -2494,6 +2503,9 @@ fn compute_legal_actions_checked(
     perf.graveyard_casts_ms = graveyard_casts_started_at.elapsed_ms();
 
     let exile_casts_started_at = PerfTimer::start();
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(actions);
+    }
     add_exile_cast_actions(game, &mut actions, player, &view, exile_has_active_grants)?;
     perf.exile_casts_ms = exile_casts_started_at.elapsed_ms();
 
@@ -2580,6 +2592,9 @@ fn compute_legal_actions_checked(
             .into_iter()
             .filter(|id| requested_action_source(*id))
         {
+            if crate::game_loop::turn_deadline_exceeded() {
+                return Ok(actions);
+            }
             let Some(card) = game.object(id) else {
                 continue;
             };

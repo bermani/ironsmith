@@ -1982,6 +1982,10 @@ impl ManaPaymentPlanner {
             active: None,
         });
         loop {
+            if crate::game_loop::turn_deadline_exceeded() {
+                cursor.search_limited = true;
+                break;
+            }
             if cursor.plans.len() >= MAX_TOTAL_PLANS
                 || (stop_after_first && !cursor.plans.is_empty())
             {
@@ -2004,6 +2008,9 @@ impl ManaPaymentPlanner {
                     } else if let Some(selection) = cursor.selections.next_complete() {
                         (selection, false)
                     } else {
+                        if crate::game_loop::turn_deadline_exceeded() {
+                            cursor.search_limited = true;
+                        }
                         break;
                     };
                 if self.sliced {
@@ -2529,6 +2536,10 @@ impl CandidateSearch {
             return Some(result.clone());
         }
         while *remaining > 0 {
+            if crate::game_loop::turn_deadline_exceeded() {
+                self.result = Some(Err(ManaPaymentFailure::SearchLimitReached));
+                return Some(Err(ManaPaymentFailure::SearchLimitReached));
+            }
             *remaining -= 1;
             if let Some(cleanup) = self.cleanup.as_mut() {
                 self.visited += 1;
@@ -3391,6 +3402,9 @@ impl Iterator for CompleteAlternativeSelections {
     type Item = AlternativeSelection;
     fn next(&mut self) -> Option<Self::Item> {
         loop {
+            if crate::game_loop::turn_deadline_exceeded() {
+                return None;
+            }
             if let Some(assignments) = self.assignments.as_mut() {
                 for selection in assignments {
                     if self.required.iter().all(|required| {
@@ -3505,6 +3519,9 @@ impl Iterator for AlternativeAssignments {
     type Item = AlternativeSelection;
     fn next(&mut self) -> Option<Self::Item> {
         while let Some((index, selected)) = self.pending.pop() {
+            if crate::game_loop::turn_deadline_exceeded() {
+                return None;
+            }
             if index == self.sources.len() {
                 let mut remaining = Vec::new();
                 let mut allocations = Vec::new();

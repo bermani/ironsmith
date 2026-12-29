@@ -4411,11 +4411,22 @@ fn mana_cost_can_be_paid_with_view_at_x(
     )
 }
 
-pub(crate) fn mana_cost_with_locked_x_and_generic_reduction(
+pub(crate) fn try_mana_cost_with_locked_x_and_generic_reduction(
     cost: &crate::mana::ManaCost,
     x_value: u32,
     reduction: u32,
-) -> crate::mana::ManaCost {
+) -> Option<crate::mana::ManaCost> {
+    let x_pip_count = cost
+        .pips()
+        .iter()
+        .filter(|pip| pip.contains(&crate::mana::ManaSymbol::X))
+        .count();
+    if x_pip_count > 0
+        && u64::from(x_value).saturating_mul(x_pip_count as u64)
+            > crate::mana::MAX_EXPANDED_GENERIC_PIPS as u64
+    {
+        return None;
+    }
     let cost = cost.clone().bind_x_payment_if_unbound(x_value);
     let mut pips = Vec::new();
     for pip in cost.pips() {
@@ -4428,7 +4439,16 @@ pub(crate) fn mana_cost_with_locked_x_and_generic_reduction(
             pips.push(pip.clone());
         }
     }
-    cost.with_pips(pips).reduce_generic(reduction)
+    Some(cost.with_pips(pips).reduce_generic(reduction))
+}
+
+pub(crate) fn mana_cost_with_locked_x_and_generic_reduction(
+    cost: &crate::mana::ManaCost,
+    x_value: u32,
+    reduction: u32,
+) -> crate::mana::ManaCost {
+    try_mana_cost_with_locked_x_and_generic_reduction(cost, x_value, reduction)
+        .unwrap_or_else(|| cost.clone().bind_x_payment_if_unbound(x_value))
 }
 
 
@@ -9385,7 +9405,9 @@ pub(crate) fn can_pay_mana_cost_with_available_sources_except(
         return false;
     };
 
-    let mut pips = crate::mana::unit_payment_pips(cost, x_value, life_payments);
+    let Some(mut pips) = crate::mana::try_unit_payment_pips(cost, x_value, life_payments) else {
+        return false;
+    };
     pips.sort_by_key(|pip| pip_payment_sort_key(pip));
     let has_life_payment_option = pips
         .iter()

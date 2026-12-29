@@ -78,11 +78,11 @@ fn try_candidates_inner(
         return None;
     }
 
-    let slots = crate::mana::unit_payment_pips(
+    let slots = crate::mana::try_unit_payment_pips(
         &request.cost,
         request.x_value,
         crate::mana::ManaLifePayments::NONE,
-    );
+    )?;
     if slots.is_empty() {
         crate::perf::tier("analytic", "none:no-slots");
         return None;
