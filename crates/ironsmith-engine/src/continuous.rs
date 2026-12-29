@@ -3084,6 +3084,32 @@ impl<'game> LayerBatchGuard<'game> {
         Self { game_addr, keys, _game: game }
     }
 
+    fn update_batch(
+        &self,
+        indices: &[usize],
+        order: &[ObjectId],
+        chars_by_id: &rustc_hash::FxHashMap<ObjectId, CalculatedCharacteristics>,
+    ) {
+        if indices.is_empty() {
+            return;
+        }
+        IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
+            let mut calculations = calculations.borrow_mut();
+            let stamp = bump_characteristic_context_revision();
+            bump_nested_context_epoch();
+            for &idx in indices {
+                let key = self.keys[idx];
+                if let Some(chars) = chars_by_id.get(&order[idx])
+                    && let Some(entry) = calculations
+                        .get_mut(&key)
+                        .and_then(|entries| entries.last_mut())
+                {
+                    *entry = (stamp, chars.clone());
+                }
+            }
+        });
+    }
+
     fn update(&self, idx: usize, chars: &CalculatedCharacteristics) {
         let key = self.keys[idx];
         IN_PROGRESS_CHARACTERISTIC_CALCULATIONS.with(|calculations| {
@@ -4328,17 +4354,19 @@ fn add_intrinsic_basic_land_mana_abilities(chars: &mut CalculatedCharacteristics
     if !chars.card_types.contains(&CardType::Land) {
         return;
     }
-    for subtype in [
-        Subtype::Plains,
-        Subtype::Island,
-        Subtype::Swamp,
-        Subtype::Mountain,
-        Subtype::Forest,
-    ] {
-        if !chars.subtypes.contains(&subtype) {
-            continue;
-        }
-        chars.abilities.supply_basic_land_mana(subtype);
+    let mut mask = 0u8;
+    for subtype in chars.subtypes.iter() {
+        mask |= match subtype {
+            Subtype::Plains => 1 << 0,
+            Subtype::Island => 1 << 1,
+            Subtype::Swamp => 1 << 2,
+            Subtype::Mountain => 1 << 3,
+            Subtype::Forest => 1 << 4,
+            _ => 0,
+        };
+    }
+    if mask != 0 {
+        chars.abilities.supply_basic_land_mana_mask(mask);
     }
 }
 
@@ -4909,6 +4937,7 @@ fn calculate_characteristics_layer_batch_internal(
             }
         }
         if layer == Layer::Ability {
+            let mut dirty = Vec::new();
             for (idx, &id) in order.iter().enumerate() {
                 let (Some(object), Some(chars)) = (objects.get(&id), chars_by_id.get_mut(&id))
                 else {
@@ -4918,10 +4947,14 @@ fn calculate_characteristics_layer_batch_internal(
                 let prev_static_len = chars.static_abilities.len();
                 add_intrinsic_abilities(chars);
                 game.apply_deploy_creatures_ability_layer(object, chars);
-                if chars.abilities.len() != prev_len || chars.static_abilities.len() != prev_static_len {
-                    publish_early(idx, chars);
+                if !defer_publication
+                    && (chars.abilities.len() != prev_len
+                        || chars.static_abilities.len() != prev_static_len)
+                {
+                    dirty.push(idx);
                 }
             }
+            guards.update_batch(&dirty, &order, &chars_by_id);
         }
         let Some(layer_effects) = effects_by_layer.get(&layer) else {
             if layer == Layer::Copy {

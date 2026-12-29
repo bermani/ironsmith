@@ -18,7 +18,7 @@ pub(super) use resumable::{
     with_checked_query,
 };
 pub(crate) use resumable::{
-    mana_payment_is_assumed, root_flag, root_simple_mana_analysis, with_assumed_mana_for_presentation, with_bounded_payment_recheck,
+    mana_payment_is_assumed, root_flag, root_mana_life_payments, root_simple_mana_analysis, root_tally_supply, with_assumed_mana_for_presentation, with_bounded_payment_recheck,
     RootFlag,
 };
 

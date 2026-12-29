@@ -1126,18 +1126,59 @@ fn validate_final_pt_characteristics(game: &GameState, effects: &[ContinuousEffe
     -> Result<FinalCharacteristics, StaticEffectDiscoveryError>
 {
     // An inert hidden card cannot fail this check (see `is_inert_hidden_card`),
-    // and most of a game's objects are such cards. When `effects` is empty,
-    // only objects with P/T or hone counters, attachments, optional text
-    // fragments, or unusual faces can fail `validate_numeric_range()`, and
-    // narrowing skips the full batch via `effect_free_characteristics_batch`.
-    let narrow = effects.is_empty();
-    let ids: Vec<_> = game.non_inert_object_ids(effects).iter().copied().filter(|id| {
+    // and most of a game's objects are such cards. When no effect can introduce
+    // a text-change domain error or optional-text-fragment plan ability, only
+    // objects with P/T or hone counters, attachments, optional text fragments,
+    // unusual faces, or an applicable P/T effect can fail
+    // `validate_numeric_range()`.
+    let may_have_text_or_copy = effects.iter().any(|effect| {
+        matches!(
+            &effect.modification,
+            Modification::RewriteText(_)
+                | Modification::RemoveOptionalTextFragments(_)
+                | Modification::CopyOf { .. }
+                | Modification::MergeComponent { .. }
+                | Modification::SetTextBox(_)
+        ) || matches!(
+            &effect.modification,
+            Modification::AddAbilityGeneric(ability)
+                if crate::continuous::optional_text_fragments::is_plan_ability(ability)
+        )
+    });
+    let has_pt_or_type_change = effects.iter().any(|effect| {
+        effect.modification.layer() == Layer::PowerToughness
+            || matches!(
+                effect.modification,
+                Modification::AddCardTypes(_) | Modification::SetCardTypes(_)
+            )
+    });
+    let narrow_fast_nopt = !may_have_text_or_copy && !has_pt_or_type_change;
+    let non_inert = game.non_inert_object_ids(effects);
+    let ids: Vec<_> = non_inert.iter().copied().filter(|id| {
         game.object(*id).is_some_and(|object| {
             (object.zone != Zone::Battlefield || !game.is_phased_out(*id))
-                && (!narrow || object_may_fail_numeric_range(game, object, effects))
+                && (!narrow_fast_nopt || object_may_fail_numeric_range(game, object, effects))
         })
     }).collect();
     if ids.is_empty() {
+        return Ok(FinalCharacteristics::new());
+    }
+    if narrow_fast_nopt {
+        // No effect can alter power, toughness, card types, text-change domain,
+        // or optional text fragments: validate the narrowed candidates against
+        // an empty effect list and return an empty map so callers never seed
+        // incomplete characteristics into the clean cache.
+        let chars = crate::continuous::calculate_characteristics_batch_with_effects(
+            &ids,
+            game.objects_map(),
+            &[],
+            &game.battlefield,
+            game.commander_objects(),
+            game,
+        );
+        for value in chars.values() {
+            value.validate_numeric_range()?;
+        }
         return Ok(FinalCharacteristics::new());
     }
     let chars = crate::continuous::calculate_characteristics_batch_with_effects(&ids,

@@ -186,6 +186,61 @@ struct SpentManaUnitCommit {
 }
 
 impl GameState {
+    pub(crate) fn cached_tally_supply(
+        &self,
+        payer: PlayerId,
+    ) -> Option<Option<(Vec<u8>, usize)>> {
+        if crate::continuous::characteristic_memo_context(self).is_some() {
+            return None;
+        }
+        let key = self.tally_supply_memo_key();
+        let slot = self.runtime_cache.tally_supply_memo.borrow();
+        let (mk, entries) = slot.as_ref()?;
+        (*mk == key)
+            .then(|| entries.iter().find(|(p, _)| *p == payer).map(|(_, v)| v.clone()))
+            .flatten()
+    }
+
+    pub(crate) fn store_tally_supply(
+        &self,
+        payer: PlayerId,
+        key: (DirtyStateKey, crate::incremental::ChangeCursor, usize, usize, usize, usize, usize, usize),
+        supply: Option<(Vec<u8>, usize)>,
+    ) {
+        if crate::continuous::characteristic_memo_context(self).is_some()
+            || self.tally_supply_memo_key() != key
+        {
+            return;
+        }
+        let mut slot = self.runtime_cache.tally_supply_memo.borrow_mut();
+        match slot.as_mut() {
+            Some((mk, entries)) if *mk == key => {
+                if entries.iter().all(|(p, _)| *p != payer) {
+                    Arc::make_mut(entries).push((payer, supply));
+                }
+            }
+            _ => {
+                *slot = Some((key, Arc::new(vec![(payer, supply)])));
+            }
+        }
+    }
+
+    pub(crate) fn tally_supply_memo_key(
+        &self,
+    ) -> (DirtyStateKey, crate::incremental::ChangeCursor, usize, usize, usize, usize, usize, usize) {
+        let effects = &self.effect_store;
+        (
+            self.dirty_state_key(),
+            self.changes.cursor(),
+            effects.replacement_effects.effects().len(),
+            effects.delayed_triggers.len(),
+            effects.pending_trigger_entries.len(),
+            effects.pending_reflexive_triggers.len(),
+            effects.granted_mana_abilities.len(),
+            effects.mana_spend_effects.permissions.len(),
+        )
+    }
+
     /// Update continuous effects from static abilities on the battlefield.
     ///
     /// This scans all permanents with static abilities that generate continuous
@@ -2131,15 +2186,58 @@ impl GameState {
         payer: PlayerId,
         _source: Option<ObjectId>,
     ) -> crate::mana::ManaLifePayments {
-        let mut payments = crate::mana::ManaLifePayments::NONE;
-        self.with_active_battlefield_static_abilities(|_, controller, ability| {
-            if controller == payer
-                && let Some((symbol, life)) = ability.mana_life_payment()
-            {
-                payments.grant(symbol, life);
-            }
-            None::<()>
+        if crate::continuous::characteristic_memo_context(self).is_some() {
+            return crate::decision::root_mana_life_payments(self, payer, || {
+                let mut payments = crate::mana::ManaLifePayments::NONE;
+                self.with_active_battlefield_static_abilities(|_, controller, ability| {
+                    if controller == payer
+                        && let Some((symbol, life)) = ability.mana_life_payment()
+                    {
+                        payments.grant(symbol, life);
+                    }
+                    None::<()>
+                });
+                payments
+            });
+        }
+        let key = self.dirty_state_key();
+        let cursor = self.changes.cursor();
+        if let Some((mk, mc, entries)) = self.runtime_cache.mana_life_payments_memo.borrow().as_ref()
+            && *mk == key
+            && *mc == cursor
+            && let Some((_, payments)) = entries.iter().find(|(p, _)| *p == payer)
+        {
+            return *payments;
+        }
+        let marker = crate::continuous::provisional_condition_marker();
+        let payments = crate::decision::root_mana_life_payments(self, payer, || {
+            let mut payments = crate::mana::ManaLifePayments::NONE;
+            self.with_active_battlefield_static_abilities(|_, controller, ability| {
+                if controller == payer
+                    && let Some((symbol, life)) = ability.mana_life_payment()
+                {
+                    payments.grant(symbol, life);
+                }
+                None::<()>
+            });
+            payments
         });
+        if !crate::continuous::computed_provisionally(marker)
+            && self.dirty_state_key() == key
+            && self.changes.cursor() == cursor
+        {
+            let mut slot = self.runtime_cache.mana_life_payments_memo.borrow_mut();
+            match slot.as_mut() {
+                Some((mk, mc, entries)) if *mk == key && *mc == cursor => {
+                    if entries.iter().all(|(p, _)| *p != payer) {
+                        Arc::make_mut(entries).push((payer, payments));
+                    }
+                }
+                _ => {
+                    *slot = Some((key, cursor, Arc::new(vec![(payer, payments)])));
+                }
+            }
+        }
         payments
     }
 
@@ -4144,14 +4242,31 @@ impl GameState {
         life_options: Option<(bool, bool, crate::mana::ManaLifePayments)>,
         accept: &mut dyn FnMut(&[PayableManaUnit], &ManaPaymentPlan) -> bool,
     ) -> Option<(Vec<PayableManaUnit>, ManaPaymentPlan)> {
-        let default_policy = match self.try_mana_spend_policy_for_reason(payer, source, reason) {
-            Ok(policy) => policy,
-            Err(error) => {
-                self.record_token_resource_failure(&error);
-                return None;
+        let needs_default_policy = policy_override.is_none()
+            || (reason == crate::costs::PaymentReason::CastSpell
+                && source.is_some_and(|s| {
+                    self.object(s).is_some_and(|object| {
+                        object.zone == Zone::Stack
+                            && (object.cast_play_permission.is_some()
+                                || object.cast_play_from_constraints.is_some())
+                    })
+                }));
+        let default_policy = if needs_default_policy {
+            match self.try_mana_spend_policy_for_reason(payer, source, reason) {
+                Ok(policy) => Some(policy),
+                Err(error) => {
+                    self.record_token_resource_failure(&error);
+                    return None;
+                }
             }
+        } else {
+            None
         };
-        let policy = policy_override.unwrap_or(&default_policy);
+        let policy = policy_override.unwrap_or_else(|| {
+            default_policy
+                .as_ref()
+                .expect("default policy computed when override absent")
+        });
         let engine_life_payments =
             self.player_mana_life_payments_for_cost(payer, source, reason, cost);
         let (allow_life_payment, prefer_life_payment, requested_life_payments) =

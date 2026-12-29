@@ -658,6 +658,36 @@ fn effect_output_changed(
     if !effect_applies_to_any_object(b, baseline, objects, game) {
         return false;
     }
+
+    let source_only = relevant_values
+        .iter()
+        .all(|(_, value)| value_reads_only_source_chars(value));
+    if source_only {
+        let Some(source_before) = baseline.get(&a.source) else {
+            return false;
+        };
+        let Some(source_obj) = objects.get(&a.source) else {
+            return false;
+        };
+        let source_after = match single_object_after(b, source_obj, source_before, baseline, game) {
+            Some(after) => after,
+            None => return false,
+        };
+        let before_pt = (source_before.power, source_before.toughness);
+        let after_pt = (source_after.power, source_after.toughness);
+        if before_pt == after_pt {
+            return false;
+        }
+        for (_, value) in relevant_values {
+            let before = evaluate_source_scalar_value(value, before_pt.0, before_pt.1);
+            let after = evaluate_source_scalar_value(value, after_pt.0, after_pt.1);
+            if before != after || before.is_none() || after.is_none() {
+                return true;
+            }
+        }
+        return false;
+    }
+
     let baseline_after = applied_baseline(b, baseline, objects, game);
     let effect_key = a as *const ContinuousEffect as usize;
     let baseline_key = baseline as *const _ as usize;
@@ -1141,6 +1171,44 @@ fn evaluate_value(
         }
         _ => ValueEval::Unknown,
     }
+}
+
+fn value_reads_only_source_chars(value: &Value) -> bool {
+    match value {
+        Value::Fixed(_) | Value::SourcePower | Value::SourceToughness => true,
+        Value::Add(left, right) => {
+            value_reads_only_source_chars(left) && value_reads_only_source_chars(right)
+        }
+        Value::DividedRoundedDown(value, divisor) if *divisor != 0 => {
+            value_reads_only_source_chars(value)
+        }
+        Value::HalfRoundedDown(value) => value_reads_only_source_chars(value),
+        _ => false,
+    }
+}
+
+/// Apply `effect` to one object's baseline frame without cloning the entire
+/// baseline map. Returns `None` when `effect` cannot apply to `object`.
+fn single_object_after(
+    effect: &ContinuousEffect,
+    object: &crate::object::Object,
+    chars: &CalculatedCharacteristics,
+    baseline: &HashMap<ObjectId, CalculatedCharacteristics>,
+    game: &GameState,
+) -> Option<CalculatedCharacteristics> {
+    if effect.has_source_controller_context()
+        && !baseline.contains_key(&effect.source_controller_context_host())
+    {
+        return None;
+    }
+    let bound = crate::continuous::bind_effect_controller_to_layer_frame(effect, baseline);
+    let effect = bound.as_ref();
+    if !effect_applies_with_chars(effect, object, chars, game) {
+        return None;
+    }
+    let mut new_chars = chars.clone();
+    apply_continuous_effect_to_chars_for_dependency(effect, &mut new_chars, object, game);
+    Some(new_chars)
 }
 
 fn evaluate_source_scalar_value(

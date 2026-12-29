@@ -463,8 +463,111 @@ impl CalculatedAbilities {
             self.origins = origins;
         } else if !(0..self.definitions.len()).any(|slot| self.origin(slot) == Some(&origin)) {
             // Equal printed or granted mana remains a separate occurrence.
-            self.push_with_origin(ability(), origin);
+            let cached = BASIC.with(|slots| {
+                let (d, _) = slots[index]
+                    .get_or_init(|| (vec![ability()].into(), Arc::new(vec![origin.clone()])));
+                d.as_slice()[0].clone()
+            });
+            debug_assert!(!matches!(cached.kind, crate::ability::AbilityKind::Triggered(_)));
+            self.definitions.push(cached);
+            std::sync::Arc::make_mut(&mut self.origins).push(origin);
         }
+    }
+
+    /// Supply intrinsic basic-land mana abilities for the bitmask of
+    /// `[Plains, Island, Swamp, Mountain, Forest]` subtypes present on a land.
+    /// When the land has no existing abilities, shares a single cached pair of
+    /// lists for that mask instead of pushing and cloning up to five times.
+    pub(super) fn supply_basic_land_mana_mask(&mut self, mask: u8) {
+        use crate::types::Subtype;
+        const BASIC_TYPES: [Subtype; 5] = [
+            Subtype::Plains,
+            Subtype::Island,
+            Subtype::Swamp,
+            Subtype::Mountain,
+            Subtype::Forest,
+        ];
+        if mask == 0 {
+            return;
+        }
+        type Lists = (SharedVec<Ability>, Arc<Vec<AbilityOrigin>>);
+        thread_local! {
+            static BASIC_MASKS: [std::cell::OnceCell<Lists>; 32] = const {
+                [
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                    std::cell::OnceCell::new(), std::cell::OnceCell::new(),
+                ]
+            };
+        }
+        if self.definitions.is_empty() && self.origins.is_empty() {
+            let (definitions, origins) = BASIC_MASKS.with(|slots| {
+                let (d, o) = slots[(mask & 0x1f) as usize].get_or_init(|| {
+                    let mut defs = Vec::with_capacity(mask.count_ones() as usize);
+                    let mut origs = Vec::with_capacity(mask.count_ones() as usize);
+                    for (bit, subtype) in BASIC_TYPES.into_iter().enumerate() {
+                        if (mask & (1 << bit)) != 0 {
+                            defs.push(
+                                Ability::basic_land_mana(subtype)
+                                    .expect("basic land type has mana"),
+                            );
+                            origs.push(AbilityOrigin::IntrinsicBasicLandMana(subtype));
+                        }
+                    }
+                    (defs.into(), Arc::new(origs))
+                });
+                (d.clone(), o.clone())
+            });
+            self.definitions = definitions;
+            self.origins = origins;
+            return;
+        }
+        let mut to_add = 0u8;
+        for (bit, subtype) in BASIC_TYPES.into_iter().enumerate() {
+            if (mask & (1 << bit)) != 0 {
+                let origin = AbilityOrigin::IntrinsicBasicLandMana(subtype);
+                if !(0..self.definitions.len()).any(|slot| self.origin(slot) == Some(&origin)) {
+                    to_add |= 1 << bit;
+                }
+            }
+        }
+        if to_add == 0 {
+            return;
+        }
+        BASIC_MASKS.with(|slots| {
+            let (d, o) = slots[(to_add & 0x1f) as usize].get_or_init(|| {
+                let mut defs = Vec::with_capacity(to_add.count_ones() as usize);
+                let mut origs = Vec::with_capacity(to_add.count_ones() as usize);
+                for (bit, subtype) in BASIC_TYPES.into_iter().enumerate() {
+                    if (to_add & (1 << bit)) != 0 {
+                        defs.push(
+                            Ability::basic_land_mana(subtype)
+                                .expect("basic land type has mana"),
+                        );
+                        origs.push(AbilityOrigin::IntrinsicBasicLandMana(subtype));
+                    }
+                }
+                (defs.into(), Arc::new(origs))
+            });
+            let origins = std::sync::Arc::make_mut(&mut self.origins);
+            for (ability, origin) in d.as_slice().iter().zip(o.iter()) {
+                self.definitions.push(ability.clone());
+                origins.push(origin.clone());
+            }
+        });
     }
 
     pub fn push_with_origin(&mut self, mut ability: Ability, origin: AbilityOrigin) {

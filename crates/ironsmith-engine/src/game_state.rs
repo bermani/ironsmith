@@ -1898,6 +1898,21 @@ struct RuntimeCacheState {
     continuous_state_active_player: Cell<PlayerId>,
     continuous_state_phase: Cell<Phase>,
     continuous_state_step: Cell<Option<Step>>,
+    /// Memoized per-player `ManaLifePayments` (e.g. K'rrik).
+    mana_life_payments_memo: RefCell<
+        Option<(
+            DirtyStateKey,
+            crate::incremental::ChangeCursor,
+            Arc<Vec<(PlayerId, crate::mana::ManaLifePayments)>>,
+        )>,
+    >,
+    /// Memoized unconstrained `tally_bound` supply per player.
+    tally_supply_memo: RefCell<
+        Option<(
+            (DirtyStateKey, crate::incremental::ChangeCursor, usize, usize, usize, usize, usize, usize),
+            Arc<Vec<(PlayerId, Option<(Vec<u8>, usize)>)>>,
+        )>,
+    >,
     /// Monotonic generation for state changes that can alter calculated
     /// characteristics without changing the object, zone, or effect lists.
     /// Combat declarations are the important example: a conditional ability
@@ -2040,6 +2055,8 @@ impl Clone for RuntimeCacheState {
             continuous_state_active_player: Cell::new(self.continuous_state_active_player.get()),
             continuous_state_phase: Cell::new(self.continuous_state_phase.get()),
             continuous_state_step: Cell::new(self.continuous_state_step.get()),
+            mana_life_payments_memo: RefCell::new(self.mana_life_payments_memo.borrow().clone()),
+            tally_supply_memo: RefCell::new(self.tally_supply_memo.borrow().clone()),
             continuous_context_revision: Cell::new(self.continuous_context_revision.get()),
             // Preserve the revision/epoch-keyed caches: checkpoint restores
             // and hypothetical clones start warm instead of re-deriving the
@@ -2109,6 +2126,8 @@ impl RuntimeCacheState {
             continuous_state_active_player: Cell::new(active_player),
             continuous_state_phase: Cell::new(Phase::Beginning),
             continuous_state_step: Cell::new(Some(Step::Untap)),
+            mana_life_payments_memo: RefCell::new(None),
+            tally_supply_memo: RefCell::new(None),
             continuous_context_revision: Cell::new(0),
             effects_snapshot: RefCell::new(None),
             controller_cache: RefCell::new(None),

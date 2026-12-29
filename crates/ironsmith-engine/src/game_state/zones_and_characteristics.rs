@@ -6048,7 +6048,7 @@ retain_original_types: false, retain_original_name: false,
         effects
     }
 
-    fn dirty_state_key(&self) -> DirtyStateKey {
+    pub(crate) fn dirty_state_key(&self) -> DirtyStateKey {
         self.observe_rule_inputs();
         self.observed_state_key()
     }

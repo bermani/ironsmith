@@ -1390,13 +1390,6 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
         crate::perf::tier("neg", "decline:multi-use");
         return false;
     }
-    // Constrained costs and sources with nontrivial activation costs use this
-    // complete planner in the public affordability query. Calling that query here would re-enter the same payment search.
-    // Keep the preceding conservative bounds, then let the current search
-    // validate producer provenance and the X allocation itself.
-    // Asked before the projection scan below: both only decline the veto,
-    // and that scan asks whether each mana ability's own mana cost can be
-    // paid, which comes back here once per such ability at every depth.
     if !request.cost.spending_restrictions().is_empty()
         || request.cost.has_waterbend_obligation()
         || crate::decision::payment_requires_stateful_sources(game, request.payer, &view)
@@ -1404,12 +1397,6 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
         crate::perf::tier("neg", "decline:restricted-or-stateful");
         return false;
     }
-    // A positive estimate always falls through to full planning. Only a
-    // negative estimate needs an independent projection of every source.
-    // A permanent this same cost taps cannot also be tapped for mana: the
-    // search never offers its tap abilities, so the solver must not count
-    // them. Counting them sent every unaffordable "{N}, {T}: ..." ability
-    // whose own mana made the difference into an exhaustive search.
     let reserved = tap_only_reserved_sources(game, request, &view);
     let payable = crate::decision::can_pay_mana_cost_with_available_sources_except(
         game,
@@ -1427,9 +1414,6 @@ fn remaining_mana_is_unpayable(game: &GameState, request: &ManaPaymentRequest) -
         crate::perf::tier("neg", "solver:maybe");
         return false;
     }
-    // A tap cost alone does not prove independence: the activation may also
-    // untap another source, change an ability, or expose a new resource. Only
-    // veto costs when every currently legal activation has an exact projection.
     let analysis = super::sources::ManaSourceAnalysis::with_view(game, view);
     if collect_projected_choices(game, request, false, &analysis, |_, projection| projection.is_none())
         .into_iter()
@@ -1619,6 +1603,15 @@ fn finite_fixed_production_is_insufficient(
     }
     if !request.allow_mana_abilities {
         return true;
+    }
+    let effects = &game.effect_store;
+    if !effects.continuous_effects.effects().is_empty()
+        || !effects.continuous_effects.static_ability_effects().is_empty()
+        || game.board_static_summary().may_emit
+        || !effects.granted_mana_abilities.is_empty()
+        || !effects.pending_reflexive_triggers.is_empty()
+    {
+        return false;
     }
     let analysis = view.simple_battlefield_mana_analysis(request.payer);
     for &source in analysis.mana_source_ids() {
@@ -3250,12 +3243,28 @@ impl ManaPaymentAnalysis {
     /// that only reads the yes/no, such as the inspector greying out an
     /// ability, follows one candidate line instead and answers in constant time.
     pub fn check(game: &GameState, request: ManaPaymentRequest) -> Self {
+        Self::check_inner(game, request, false)
+    }
+
+    pub(crate) fn check_after_affordability_gate(
+        game: &GameState,
+        request: ManaPaymentRequest,
+    ) -> Self {
+        Self::check_inner(game, request, true)
+    }
+
+    fn check_inner(
+        game: &GameState,
+        request: ManaPaymentRequest,
+        skip_affordability_gate: bool,
+    ) -> Self {
         Self {
             game: Box::new(game.clone()),
             request,
             planner: ManaPaymentPlanner {
                 sliced: true,
                 lazy_candidates: true,
+                skip_affordability_gate,
                 ..Default::default()
             },
             result: None,
@@ -4097,7 +4106,7 @@ fn collapse_interchangeable_choices(
     // source's output. Preserve those branches until their dependencies are
     // represented by the compact state model.
     if super::sources::has_potential_mana_triggers(game, view)
-        || !game.effect_store.replacement_effects.effects().is_empty()
+        || super::sources::has_mana_modifying_replacements(game)
         || game.mana_activation_may_change_derived_state()
         || !every_mana_ability_is_used_at_most_once(game, request, view)
     {
