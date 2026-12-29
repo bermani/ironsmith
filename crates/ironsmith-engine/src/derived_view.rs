@@ -681,6 +681,7 @@ impl<'a> DerivedGameView<'a> {
     }
 
     pub(crate) fn new(game: &'a GameState) -> Self {
+        crate::perf::work(crate::perf::Work::DerivedViewCreated);
         if game.continuous_state_is_clean() {
             Self::from_refreshed_state(game)
         } else {

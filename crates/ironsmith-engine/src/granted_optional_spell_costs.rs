@@ -412,6 +412,7 @@ fn preview_for_cast(
             if can_exclude_providers(game, &view) {
                 return false;
             }
+            crate::perf::work(crate::perf::Work::UnpayableFallbackScan);
             game.objects_in_deterministic_order()
                     .into_iter()
                     .map(|object| object.id)

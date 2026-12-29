@@ -6313,7 +6313,13 @@ impl GameState {
         &self,
         effects: &[ContinuousEffect],
     ) -> Arc<Vec<ObjectId>> {
-        if !self.effect_free_gate_open()
+        let gate_open = self.effect_free_gate_open();
+        if gate_open {
+            crate::perf::work(crate::perf::Work::EffectFreeGateOpen);
+        } else {
+            crate::perf::work(crate::perf::Work::EffectFreeGateClosed);
+        }
+        if !gate_open
             || self.conspiracy.is_some()
             || crate::continuous::characteristic_memo_context(self).is_some()
         {
@@ -6389,7 +6395,13 @@ impl GameState {
         &self,
         effects: &[ContinuousEffect],
     ) -> Arc<Vec<ObjectId>> {
-        if !self.effect_free_gate_open()
+        let gate_open = self.effect_free_gate_open();
+        if gate_open {
+            crate::perf::work(crate::perf::Work::EffectFreeGateOpen);
+        } else {
+            crate::perf::work(crate::perf::Work::EffectFreeGateClosed);
+        }
+        if !gate_open
             || self.conspiracy.is_some()
             || crate::continuous::characteristic_memo_context(self).is_some()
         {

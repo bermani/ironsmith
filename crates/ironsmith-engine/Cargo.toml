@@ -140,6 +140,8 @@ handwritten-parse-support = []
 bench-support = []
 # Skip nested diagnostic clocks. Detailed timing fields report zero.
 omit-detail-timings = []
+# Opt-in thread-local engine work counters (`take_work_counts`). Off by default.
+perf-counters = []
 shadow-continuous = ["serialization"]
 paranoid-invariants = []
 dhat-heap = []

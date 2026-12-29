@@ -62,6 +62,10 @@ pub(crate) fn generate_replacement_effect_groups(
     // object. Every zone remains in scope, including hidden-zone replacements.
     let continuous = game.try_all_continuous_effects_arc()?;
     let object_ids = game.active_replacement_source_ids(&continuous);
+    crate::perf::work_n(
+        crate::perf::Work::ReplacementObjsScanned,
+        object_ids.len() as u64,
+    );
     // A source whose characteristics the effect-free baseline still serves
     // unchanged generates what it generated last time (see
     // `GameState::effect_free_view`); only the others are calculated.
