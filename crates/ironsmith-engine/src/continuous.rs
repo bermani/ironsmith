@@ -6647,8 +6647,13 @@ fn continuous_effect_condition_is_active_for(
     // while granting that Equipment an ability). Re-entering the same
     // condition evaluates it as though this effect did not apply, which ends
     // the recursion instead of overflowing the stack.
+    // Canonicalize the guard key with `static_condition_is_active_with_iterated_player`:
+    // conditions that do not read the static recipient must share `(source, None, cond)`
+    // so a static check and its generated continuous effect cannot bounce through each other.
+    let guard_recipient = recipient
+        .filter(|_| crate::condition_eval::condition_reads_static_recipient(condition));
     let Some(_guard) =
-        ConditionPredicateEvaluationGuard::enter(effect.source, recipient, condition)
+        ConditionPredicateEvaluationGuard::enter(effect.source, guard_recipient, condition)
     else {
         return false;
     };
@@ -6709,10 +6714,10 @@ pub(crate) fn computed_provisionally(marker: Option<u64>) -> bool {
     marker.is_some_and(|before| CONDITION_REENTRY_FALLBACKS.with(std::cell::Cell::get) != before)
 }
 
-struct ConditionPredicateEvaluationGuard;
+pub(crate) struct ConditionPredicateEvaluationGuard;
 
 impl ConditionPredicateEvaluationGuard {
-    fn enter(
+    pub(crate) fn enter(
         source: ObjectId,
         recipient: Option<ObjectId>,
         condition: &crate::ConditionExpr,
