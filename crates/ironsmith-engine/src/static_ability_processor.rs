@@ -703,6 +703,11 @@ pub fn generate_continuous_effects_from_static_abilities(
     let mut text_box_cache: FxMap<ObjectId, crate::continuous::CalculatedAbilities> = FxMap::default();
     let mut sources = Vec::new();
 
+    let registered_late_grants: Vec<&ContinuousEffect> = registered_effects
+        .iter()
+        .filter(|effect| registered_grant_may_emit_late_effects(effect))
+        .collect();
+    let objects = game.objects_map();
     let object_ids = game.object_ids_in_deterministic_order();
     // Iterate over all objects and apply static abilities only in zones where they function.
     for object_id in object_ids {
@@ -712,8 +717,12 @@ pub fn generate_continuous_effects_from_static_abilities(
         if object.zone == crate::zone::Zone::Battlefield && game.is_phased_out(object_id) {
             continue;
         }
+        let may_receive_late_grant = registered_late_grants.iter().any(|effect| {
+            !crate::continuous::effect_target_definitely_excludes_object(effect, object, objects)
+        });
         let may_have_static = (object.zone == crate::zone::Zone::Battlefield
             && (text_box_scope.includes(object_id) || !object.level_granted_abilities().is_empty()))
+            || may_receive_late_grant
             || !object.temporary_static_ability_grants.is_empty()
             || object
                 .abilities
@@ -1166,8 +1175,9 @@ fn validate_final_pt_characteristics(game: &GameState, effects: &[ContinuousEffe
     if narrow_fast_nopt {
         // No effect can alter power, toughness, card types, text-change domain,
         // or optional text fragments: validate the narrowed candidates against
-        // an empty effect list and return an empty map so callers never seed
-        // incomplete characteristics into the clean cache.
+        // an empty effect list. When registered effects are present, return an
+        // empty map so callers never seed incomplete characteristics into the
+        // clean cache.
         let chars = crate::continuous::calculate_characteristics_batch_with_effects(
             &ids,
             game.objects_map(),
@@ -1179,7 +1189,11 @@ fn validate_final_pt_characteristics(game: &GameState, effects: &[ContinuousEffe
         for value in chars.values() {
             value.validate_numeric_range()?;
         }
-        return Ok(FinalCharacteristics::new());
+        return Ok(if effects.is_empty() {
+            chars
+        } else {
+            FinalCharacteristics::new()
+        });
     }
     let chars = crate::continuous::calculate_characteristics_batch_with_effects(&ids,
         game.objects_map(), effects, &game.battlefield, game.commander_objects(), game);
@@ -1235,13 +1249,22 @@ pub(crate) fn try_generate_continuous_effects_and_final_characteristics(
             return Ok((Vec::new(), chars));
         }
     }
+    let registered_late_grants: Vec<&ContinuousEffect> = registered
+        .iter()
+        .filter(|effect| registered_grant_may_emit_late_effects(effect))
+        .collect();
+    let objects = game.objects_map();
     let mut text_cache = FxMap::default();
     let mut sources = Vec::new();
     for object_id in game.object_ids_in_deterministic_order() {
         let Some(object) = game.object(object_id) else { continue; };
         if object.zone == Zone::Battlefield && game.is_phased_out(object_id) { continue; }
+        let may_receive_late_grant = registered_late_grants.iter().any(|effect| {
+            !crate::continuous::effect_target_definitely_excludes_object(effect, object, objects)
+        });
         let may_have_static = (object.zone == Zone::Battlefield
             && (scope.includes(object_id) || !object.level_granted_abilities().is_empty()))
+            || may_receive_late_grant
             || !object.temporary_static_ability_grants.is_empty()
             || object
                 .abilities

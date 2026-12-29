@@ -3922,28 +3922,21 @@ impl CantEffectTracker {
         EMPTY.get_or_init(|| crate::cow::CowArc::new(Self::new()))
     }
 
-    fn clone_pristine() -> crate::cow::CowArc<Self> {
+    fn with_tls_pristine<R>(f: impl FnOnce(&crate::cow::CowArc<Self>) -> R) -> R {
         thread_local! {
             static TLS_EMPTY: crate::cow::CowArc<CantEffectTracker> =
                 crate::cow::CowArc::new(CantEffectTracker::new());
         }
-        TLS_EMPTY.with(|c| c.clone())
+        TLS_EMPTY.with(f)
+    }
+
+    fn clone_pristine() -> crate::cow::CowArc<Self> {
+        Self::with_tls_pristine(Clone::clone)
     }
 
     fn is_pristine(&self) -> bool {
-        thread_local! {
-            static TLS_EMPTY_PTR: usize = 0;
-        }
         std::ptr::eq(self, &**Self::pristine())
-            || Self::clone_pristine_ptr_eq(self)
-    }
-
-    fn clone_pristine_ptr_eq(other: &Self) -> bool {
-        thread_local! {
-            static TLS_EMPTY: crate::cow::CowArc<CantEffectTracker> =
-                crate::cow::CowArc::new(CantEffectTracker::new());
-        }
-        TLS_EMPTY.with(|c| std::ptr::eq(other, &**c))
+            || Self::with_tls_pristine(|empty| std::ptr::eq(self, &**empty))
     }
 
     /// Create a new empty tracker.
