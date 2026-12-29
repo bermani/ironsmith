@@ -1166,6 +1166,9 @@ fn append_granted_land_play_actions_from_public_zone(
     _view: &DerivedGameView<'_>,
 ) -> Result<(), crate::effects::ExecutionError> {
     for card_id in game.zone_ids(zone) {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if !requested_action_source(card_id) {
             continue;
         }
@@ -1197,6 +1200,9 @@ fn append_adventure_exiled_land_play_actions(
     player: PlayerId,
 ) -> Result<(), crate::effects::ExecutionError> {
     for &card_id in &game.exile {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if !requested_action_source(card_id) {
             continue;
         }
@@ -1459,6 +1465,9 @@ fn add_battlefield_cast_actions(
 ) {
     let has_grants = view.player_has_active_grants_for_zone(player, Zone::Battlefield);
     for card_id in game.zone_ids(Zone::Battlefield) {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return;
+        }
         if !requested_action_source(card_id) {
             continue;
         }
@@ -1542,6 +1551,9 @@ fn add_graveyard_cast_actions(
     graveyard_has_active_grants: bool,
 ) -> Result<(), crate::effects::ExecutionError> {
     for &card_id in graveyard {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if let Some(card) = game.object(card_id) {
             append_cast_actions_from_zone_for_card(
                 game,
@@ -1589,6 +1601,9 @@ fn add_library_cast_actions(
     // play the top card of their library"); only a grant to this player that
     // covers that exact top opens it.
     for card_id in other_players_granted_library_tops(game, player) {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if !requested_action_source(card_id) {
             continue;
         }
@@ -1687,6 +1702,9 @@ fn add_exile_cast_actions(
     exile_has_active_grants: bool,
 ) -> Result<(), crate::effects::ExecutionError> {
     for &card_id in &game.exile {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if !requested_action_source(card_id) {
             continue;
         }
@@ -1769,6 +1787,9 @@ fn add_hand_alternative_cast_actions(
     cast_ctx: &CastLegalityContext<'_>,
 ) {
     for summary in hand_summaries {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return;
+        }
         if !summary.has_any_alternative_branch(hand_has_active_grants) {
             continue;
         }
@@ -1951,6 +1972,9 @@ fn add_battlefield_actions(
 ) -> Result<(), crate::effects::ExecutionError> {
     let simple_mana_analysis = view.simple_battlefield_mana_analysis(player);
     for &perm_id in simple_mana_analysis.relevant_source_ids() {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Ok(());
+        }
         if !requested_action_source(perm_id) {
             continue;
         }
@@ -2115,6 +2139,9 @@ fn add_non_battlefield_ability_actions(
     use crate::special_actions::{SpecialAction, can_perform_check};
 
     for &source_id in source_ids {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return;
+        }
         let Some(obj) = game.object(source_id) else {
             continue;
         };
@@ -2615,6 +2642,9 @@ fn compute_legal_actions_checked(
     }
 
     let battlefield_abilities_started_at = PerfTimer::start();
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(actions);
+    }
     if let Some(controlled) = controlled_battlefield {
         add_battlefield_special_actions(game, &mut actions, player, &controlled)?;
     }
@@ -2642,6 +2672,9 @@ fn compute_legal_actions_checked(
     perf.battlefield_ability_affordability_ms = battlefield_breakdown.affordability_ms;
 
     let non_battlefield_abilities_started_at = PerfTimer::start();
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(actions);
+    }
     if view.may_activate_off_battlefield() || cfg!(feature = "paranoid-invariants") {
         let mut ids = collect_non_battlefield_source_ids(game, player, hand, graveyard);
         ids.retain(|id| requested_action_source(*id));

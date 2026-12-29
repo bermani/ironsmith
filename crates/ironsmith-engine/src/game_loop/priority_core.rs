@@ -429,6 +429,9 @@ fn proven_bounded_menu(
     let mut proven = Vec::new();
     let mut settled = Vec::new();
     for source in sources {
+        if crate::game_loop::turn_deadline_exceeded() {
+            break;
+        }
         let mut session = crate::decision::ManaAnalysisSession::menu_bound();
         let (found, complete) = session.run_for_game(game, budget, || match source {
             Some(source) => crate::decision::compute_actions_for_source(game, player, Some(source)),

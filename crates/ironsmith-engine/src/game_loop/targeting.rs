@@ -1362,6 +1362,9 @@ fn drain_pending_trigger_events_inner<E>(
         let groups_by_batch = |event: &TriggerEvent| event.simultaneous_batch();
         let mut pending_events = pending_events.into_iter().map(Some).collect::<Vec<_>>();
         for index in 0..pending_events.len() {
+            if crate::game_loop::turn_deadline_exceeded() {
+                break;
+            }
             let Some(event) = pending_events[index].take() else {
                 continue;
             };

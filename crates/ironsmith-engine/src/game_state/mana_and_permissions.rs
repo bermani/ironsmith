@@ -267,6 +267,29 @@ impl GameState {
     ///
     /// This scans all permanents with static abilities that generate replacement
     /// effects (enters tapped, enters with counters, etc.) and updates the
+    /// True when the manager's published static replacement effects are
+    /// guaranteed current for this clean state (matching lineage and stamp).
+    pub(crate) fn replacement_publication_is_current(&self) -> bool {
+        if self.effect_store.replacement_effects.simultaneous_static_pins().is_some()
+            || !self.continuous_state_is_clean()
+        {
+            return false;
+        }
+        let stamp = (
+            self.changes.cursor(),
+            self.effect_store.continuous_effects.revision(),
+            self.continuous_context_revision(),
+            self.turn.turn_number,
+        );
+        let indexes = self.source_indexes().borrow();
+        let lineage = indexes
+            .replacement_publication
+            .as_ref()
+            .zip(self.effect_store.replacement_effects.static_publication())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+        lineage && indexes.replacement_pub_stamp == Some(stamp)
+    }
+
     /// ReplacementEffectManager with these effects.
     pub fn update_replacement_effects(
         &mut self,
@@ -280,22 +303,64 @@ impl GameState {
             return Ok(());
         }
         if self.continuous_state_is_clean() {
-            let stamp = (
-                self.changes.cursor(),
-                self.effect_store.continuous_effects.revision(),
-                self.continuous_context_revision(),
-                self.turn.turn_number,
-            );
-            let same_pub = {
+            let cur_cursor = self.changes.cursor();
+            let cont_rev = self.effect_store.continuous_effects.revision();
+            let ctx_rev = self.continuous_context_revision();
+            let turn = self.turn.turn_number;
+            let stamp = (cur_cursor, cont_rev, ctx_rev, turn);
+            let (same_pub, delta_candidate) = {
                 let indexes = self.source_indexes().borrow();
-                indexes.replacement_pub_stamp == Some(stamp)
-                    && indexes
-                        .replacement_publication
+                let lineage = indexes
+                    .replacement_publication
+                    .as_ref()
+                    .zip(self.effect_store.replacement_effects.static_publication())
+                    .is_some_and(|(a, b)| Arc::ptr_eq(a, b));
+                if lineage && indexes.replacement_pub_stamp == Some(stamp) {
+                    (true, None)
+                } else if lineage
+                    && indexes.replacement_pub_all_self_contained
+                    && let Some((prev_cursor, prev_cont, prev_ctx, prev_turn)) =
+                        indexes.replacement_pub_stamp
+                    && prev_cont == cont_rev
+                    && prev_ctx == ctx_rev
+                    && prev_turn == turn
+                {
+                    let memo_meta = indexes
+                        .replacement_delta
                         .as_ref()
-                        .zip(self.effect_store.replacement_effects.static_publication())
-                        .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+                        .map(|m| (m.timestamps, m.fingerprint.clone()));
+                    let active = indexes.active_replacement_sources.clone();
+                    (false, Some((prev_cursor, memo_meta, active)))
+                } else {
+                    (false, None)
+                }
             };
             if same_pub {
+                return Ok(());
+            }
+            if let Some((prev_cursor, Some((memo_ts, memo_fp)), Some((active_cursor, active_ids)))) =
+                delta_candidate
+                && self.effect_free_gate_open()
+                && self.conspiracy.is_none()
+                && !self.has_deferred_announcement_draws()
+                && active_cursor == prev_cursor
+                && self.effect_free_fingerprint() == *memo_fp
+                && self
+                    .effect_store
+                    .continuous_effects
+                    .timestamp_changes_since(&memo_ts)
+                    .is_some_and(|v| v.is_empty())
+                && self.changes.all_since(prev_cursor, |&id| {
+                    active_ids.binary_search(&id).is_err()
+                        && !self.is_active_replacement_candidate(id)
+                })
+            {
+                let mut indexes = self.source_indexes().borrow_mut();
+                indexes.replacement_pub_stamp = Some(stamp);
+                indexes.active_replacement_sources = Some((cur_cursor, active_ids));
+                if let Some(memo) = indexes.replacement_delta.as_mut() {
+                    memo.objects = cur_cursor;
+                }
                 return Ok(());
             }
         }
@@ -6098,7 +6163,7 @@ impl GameState {
             )
     }
 
-    fn can_grant_replacement_ability(
+    pub(crate) fn can_grant_replacement_ability(
         modification: &crate::continuous::Modification,
         source: ObjectId,
         controller: PlayerId,
@@ -6301,6 +6366,25 @@ impl GameState {
     /// (excluding non-replacement static abilities such as keywords/anthems and
     /// ordinary small counters). Kept separate from `replacement_source_ids` so
     /// `mana_payment::color_reachability` retains its broader static-source check.
+    pub(crate) fn is_active_replacement_candidate(&self, id: ObjectId) -> bool {
+        self.object(id).is_some_and(|object| {
+            if crate::continuous::is_inert_hidden_card(self, object, &[]) {
+                return false;
+            }
+            (object.zone == Zone::Stack && object.cast_alternative_method.is_some())
+                || object.face_down_cast_state.is_some()
+                || object.linked_face_layout == crate::card::LinkedFaceLayout::Split
+                || object.subtypes.contains(&Subtype::Room)
+                || !object.temporary_static_ability_grants.is_empty()
+                || object.counters.has_ability_occurrences()
+                || object.counters.counts().iter().any(|(kind, &count)| {
+                    count > 1_000_000
+                        || matches!(kind, crate::object::CounterType::Named(name) if name.eq_ignore_ascii_case("hone"))
+                })
+                || crate::continuous::shared_printed_abilities_include_replacement(object, self)
+        })
+    }
+
     pub(crate) fn active_replacement_source_ids(
         &self,
         effects: &[ContinuousEffect],
@@ -6311,24 +6395,7 @@ impl GameState {
         {
             return self.non_inert_object_ids(effects);
         }
-        let relevant = |id: ObjectId| {
-            self.object(id).is_some_and(|object| {
-                if crate::continuous::is_inert_hidden_card(self, object, &[]) {
-                    return false;
-                }
-                (object.zone == Zone::Stack && object.cast_alternative_method.is_some())
-                    || object.face_down_cast_state.is_some()
-                    || object.linked_face_layout == crate::card::LinkedFaceLayout::Split
-                    || object.subtypes.contains(&Subtype::Room)
-                    || !object.temporary_static_ability_grants.is_empty()
-                    || object.counters.has_ability_occurrences()
-                    || object.counters.counts().iter().any(|(kind, &count)| {
-                        count > 1_000_000
-                            || matches!(kind, crate::object::CounterType::Named(name) if name.eq_ignore_ascii_case("hone"))
-                    })
-                    || crate::continuous::shared_printed_abilities_include_replacement(object, self)
-            })
-        };
+        let relevant = |id: ObjectId| self.is_active_replacement_candidate(id);
         if self.has_deferred_announcement_draws() {
             let base = Arc::new(
                 self.object_ids_in_deterministic_order()

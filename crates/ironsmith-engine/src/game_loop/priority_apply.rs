@@ -1130,7 +1130,8 @@ pub(super) fn apply_admitted_priority_action(
                 stack_id,
             );
 
-            check_modes_or_continue(game, trigger_queue, state, pending, &mut *decision_maker)
+            let r = check_modes_or_continue(game, trigger_queue, state, pending, &mut *decision_maker);
+            r
         }
         LegalAction::ActivateAbility {
             source,

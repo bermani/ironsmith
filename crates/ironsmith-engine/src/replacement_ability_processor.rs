@@ -96,6 +96,14 @@ pub(crate) fn generate_replacement_effect_groups(
     // Keep candidate sources in publication order. Inert hidden cards
     // need no second lookup, and a hit carries its output to publication
     // without a second hash table indexed by object id.
+    let mut all_self_contained = view.is_some()
+        && continuous.iter().all(|effect| {
+            !GameState::can_grant_replacement_ability(
+                &effect.modification,
+                effect.source,
+                effect.controller,
+            )
+        });
     let mut sources = Vec::new();
     let mut asked = Vec::new();
     {
@@ -115,6 +123,15 @@ pub(crate) fn generate_replacement_effect_groups(
                 let chars = view.characteristics(id)?;
                 entry.is_for(&chars).then(|| entry.output.effects.clone())
             });
+            if all_self_contained
+                && reused.is_some()
+                && !indexes
+                    .replacements
+                    .get(&id)
+                    .is_some_and(|entry| entry.output.self_contained)
+            {
+                all_self_contained = false;
+            }
             // As on a fresh calculation, empty outputs register no effects
             // and take no positions in the published tail.
             match &reused {
@@ -153,12 +170,18 @@ pub(crate) fn generate_replacement_effect_groups(
                     AbilityKind::Static(static_ability) => static_ability.activity_is_constant(),
                     _ => true,
                 });
+            if !self_contained {
+                all_self_contained = false;
+            }
             let output = crate::game_state::ReplacementIndexOutput { effects: effects.clone().into(), self_contained };
             let entry = crate::game_state::SourceIndexEntry::new(&shared, output);
             game.source_indexes().borrow_mut().replacements.insert(object_id, entry);
-        } else if view.is_some() {
-            // Published unindexed: an older entry no longer describes it.
-            game.source_indexes().borrow_mut().replacements.remove(&object_id);
+        } else {
+            all_self_contained = false;
+            if view.is_some() {
+                // Published unindexed: an older entry no longer describes it.
+                game.source_indexes().borrow_mut().replacements.remove(&object_id);
+            }
         }
         if !effects.is_empty() {
             groups.push((object_id, SourceReplacements::Fresh(effects)));
@@ -168,11 +191,15 @@ pub(crate) fn generate_replacement_effect_groups(
     if let Some(fingerprint) = fingerprint
         && !object_ids.is_empty()
     {
-        game.source_indexes().borrow_mut().replacement_delta = Some(crate::game_state::ReplacementDeltaMemo {
+        let mut indexes = game.source_indexes().borrow_mut();
+        indexes.replacement_delta = Some(crate::game_state::ReplacementDeltaMemo {
             objects: game.changes.cursor(),
             timestamps: game.effect_store.continuous_effects.timestamp_cursor(),
             fingerprint,
         });
+        indexes.replacement_pub_all_self_contained = all_self_contained;
+    } else {
+        game.source_indexes().borrow_mut().replacement_pub_all_self_contained = false;
     }
 
     #[cfg(debug_assertions)]

@@ -6678,7 +6678,7 @@ retain_original_types: false, retain_original_name: false,
             || self.battlefield_flags.rooms_with_no_unlocked_door.contains(&id)
     }
 
-    fn effect_free_fingerprint(&self) -> crate::game_state::EffectFreeFingerprint {
+    pub(crate) fn effect_free_fingerprint(&self) -> crate::game_state::EffectFreeFingerprint {
         crate::game_state::EffectFreeFingerprint {
             turn_number: self.turn.turn_number,
             active_player: self.turn.active_player,

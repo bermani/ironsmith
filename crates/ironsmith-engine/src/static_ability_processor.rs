@@ -175,6 +175,9 @@ fn append_late_static_effects(
     let mut previous_round: Option<(Vec<ContinuousEffect>, Vec<ObjectId>)> = None;
     let mut recipient_chars = std::collections::HashMap::default();
     for _ in 0..8 {
+        if crate::game_loop::turn_deadline_exceeded() {
+            break;
+        }
         // Effects below the ability layer are the only ones that can change
         // which abilities an object has, and they are the same list for every
         // recipient, so build it once per round rather than per object.
@@ -183,16 +186,26 @@ fn append_late_static_effects(
             .filter(|effect| effect.modification.layer() <= Layer::Ability)
             .cloned()
             .collect::<Vec<_>>();
-        let grant_may_emit_effects = available_effects
+        let late_grant_effects: Vec<&ContinuousEffect> = available_effects
             .iter()
-            .any(registered_grant_may_emit_late_effects);
+            .filter(|effect| registered_grant_may_emit_late_effects(effect))
+            .collect();
+        let objects = game.objects_map();
         let recipients = sources
             .iter()
             .filter(|source| {
-                (grant_may_emit_effects || abilities_grant_continuous_levels(&source.abilities))
-                    && game
-                        .object(source.object_id)
-                        .is_some_and(|object| object.zone != Zone::Battlefield || !game.is_phased_out(source.object_id))
+                let Some(object) = game.object(source.object_id) else {
+                    return false;
+                };
+                if object.zone == Zone::Battlefield && game.is_phased_out(source.object_id) {
+                    return false;
+                }
+                abilities_grant_continuous_levels(&source.abilities)
+                    || late_grant_effects.iter().any(|effect| {
+                        !crate::continuous::effect_target_definitely_excludes_object(
+                            effect, object, objects,
+                        )
+                    })
             })
             .map(|source| source.object_id)
             .collect::<Vec<_>>();
@@ -1195,12 +1208,25 @@ pub(crate) fn try_generate_continuous_effects_and_final_characteristics(
     for round in 0..limits.max_rounds {
         let before_pt = available.iter().filter(|effect|
             effect.modification.layer() <= Layer::Ability).cloned().collect::<Vec<_>>();
-        let grant_may_emit = available.iter().any(registered_grant_may_emit_late_effects);
-        let recipients = sources.iter().filter(|source|
-            (grant_may_emit || abilities_grant_continuous_levels(&source.abilities))
-                && game.object(source.object_id).is_some_and(|object|
-                    object.zone != Zone::Battlefield || !game.is_phased_out(source.object_id)))
-            .map(|source| source.object_id).collect::<Vec<_>>();
+        let late_grant_effects: Vec<&ContinuousEffect> = available
+            .iter()
+            .filter(|effect| registered_grant_may_emit_late_effects(effect))
+            .collect();
+        let objects = game.objects_map();
+        let recipients = sources.iter().filter(|source| {
+            let Some(object) = game.object(source.object_id) else {
+                return false;
+            };
+            if object.zone == Zone::Battlefield && game.is_phased_out(source.object_id) {
+                return false;
+            }
+            abilities_grant_continuous_levels(&source.abilities)
+                || late_grant_effects.iter().any(|effect| {
+                    !crate::continuous::effect_target_definitely_excludes_object(
+                        effect, object, objects,
+                    )
+                })
+        }).map(|source| source.object_id).collect::<Vec<_>>();
         let chars = crate::continuous::calculate_characteristics_batch_with_effects(
             &recipients, game.objects_map(), &before_pt, &game.battlefield,
             game.commander_objects(), game);

@@ -2414,6 +2414,11 @@ pub(crate) struct SourceIndexes {
     /// Stamp `(changes, continuous_rev, context_rev, turn)` of last clean
     /// `update_replacement_effects` publication.
     pub(crate) replacement_pub_stamp: Option<(crate::incremental::ChangeCursor, u64, u64, u32)>,
+    /// True when every source published at `replacement_pub_stamp` was
+    /// self-contained, `view.is_some()`, and no continuous effect could grant
+    /// a replacement ability. Allows skipping regeneration when `changes`
+    /// only touched objects outside `active_replacement_sources`.
+    pub(crate) replacement_pub_all_self_contained: bool,
     /// `DirtyStateKey` of last `update_cant_effects` publication when
     /// `restriction_effects`, `mana_spend_effects`, and `damage_persists` were empty.
     pub(crate) cant_pub_stamp: Option<DirtyStateKey>,

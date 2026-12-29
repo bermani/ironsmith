@@ -295,6 +295,9 @@ fn plan_prompt_mana_payment_inner(
     request: &ManaPaymentRequest,
     initial: bool,
 ) -> Result<ManaPaymentPlan, ManaPaymentFailure> {
+    if crate::game_loop::turn_deadline_exceeded() {
+        return Ok(unfunded_mana_payment_plan(game, request));
+    }
     let deferred = crate::game_loop::priority_analysis_deferred();
     let bounded = crate::game_loop::priority_analysis_bounded();
     // A bounded synchronous caller has no background worker: an edit that
@@ -632,6 +635,9 @@ fn activation_inventory_observing<D: crate::decision::DecisionMaker>(
                         .max(2);
                     let mut max_activations = 1;
                     while max_activations < probe_limit {
+                        if crate::game_loop::turn_deadline_exceeded() {
+                            return None;
+                        }
                         let legal = {
                             let view = DerivedGameView::new(&staged);
                             view.abilities_rc(choice.source)
@@ -1911,6 +1917,9 @@ impl ManaPaymentPlanner {
         request: &ManaPaymentRequest,
         stop_after_first: bool,
     ) -> Result<Vec<ManaPaymentPlan>, ManaPaymentFailure> {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return Err(ManaPaymentFailure::SearchLimitReached);
+        }
         let player = game
             .player(request.payer)
             .ok_or(ManaPaymentFailure::MissingPlayer)?;
@@ -3906,7 +3915,7 @@ fn enumerate_alternative_selections(
     out: &mut Vec<AlternativeSelection>,
     resource_first: bool,
 ) {
-    if out.len() >= PREFERRED_ALTERNATIVE_SELECTIONS {
+    if out.len() >= PREFERRED_ALTERNATIVE_SELECTIONS || crate::game_loop::turn_deadline_exceeded() {
         return;
     }
     if source_index == sources.len() {
@@ -3976,7 +3985,7 @@ fn enumerate_alternative_selections(
                 resource_first,
             );
             selected[pip_index] = None;
-            if out.len() >= PREFERRED_ALTERNATIVE_SELECTIONS {
+            if out.len() >= PREFERRED_ALTERNATIVE_SELECTIONS || crate::game_loop::turn_deadline_exceeded() {
                 break;
             }
         }
@@ -3984,7 +3993,7 @@ fn enumerate_alternative_selections(
     if source.required || resource_first {
         include_source(selected, out);
     }
-    if out.len() < PREFERRED_ALTERNATIVE_SELECTIONS {
+    if out.len() < PREFERRED_ALTERNATIVE_SELECTIONS && !crate::game_loop::turn_deadline_exceeded() {
         enumerate_alternative_selections(
             pips,
             sources,
@@ -3994,7 +4003,7 @@ fn enumerate_alternative_selections(
             resource_first,
         );
     }
-    if !source.required && !resource_first && out.len() < PREFERRED_ALTERNATIVE_SELECTIONS {
+    if !source.required && !resource_first && out.len() < PREFERRED_ALTERNATIVE_SELECTIONS && !crate::game_loop::turn_deadline_exceeded() {
         include_source(selected, out);
     }
 }

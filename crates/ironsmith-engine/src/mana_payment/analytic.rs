@@ -179,6 +179,9 @@ fn measure_choices_inner(
     let analysis = super::sources::ManaSourceAnalysis::new(game);
     let choices = collect_projected_choices(game, request, false, &analysis, |choice, p| (choice, p));
     for (choice, projection) in choices {
+        if crate::game_loop::turn_deadline_exceeded() {
+            return measured;
+        }
         if request.preferences.excluded_sources.contains(&choice.source)
             || request.activation_excluded_sources.contains(&choice.source) {
             continue;

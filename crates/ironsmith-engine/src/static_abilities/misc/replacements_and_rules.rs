@@ -5175,6 +5175,10 @@ impl StaticAbilityKind for LookAtTopCardOfLibrary {
         StaticAbilityId::LookAtTopCardOfLibrary
     }
 
+    fn may_generate_continuous_effects(&self) -> bool {
+        false
+    }
+
     fn display(&self) -> String {
         "You may look at the top card of your library any time.".to_string()
     }
@@ -5187,6 +5191,10 @@ pub struct LookAtFaceDownCreaturesYouDontControl;
 impl StaticAbilityKind for LookAtFaceDownCreaturesYouDontControl {
     fn id(&self) -> StaticAbilityId {
         StaticAbilityId::LookAtFaceDownCreaturesYouDontControl
+    }
+
+    fn may_generate_continuous_effects(&self) -> bool {
+        false
     }
 
     fn display(&self) -> String {
@@ -5203,6 +5211,10 @@ impl StaticAbilityKind for AllPlayersLookAtTopCardsOfLibraries {
         StaticAbilityId::AllPlayersLookAtTopCardsOfLibraries
     }
 
+    fn may_generate_continuous_effects(&self) -> bool {
+        false
+    }
+
     fn display(&self) -> String {
         "Players play with the top card of their libraries revealed.".to_string()
     }
@@ -5217,6 +5229,10 @@ impl StaticAbilityKind for AllPlayersLookAtYourTopLibraryCard {
         StaticAbilityId::AllPlayersLookAtYourTopLibraryCard
     }
 
+    fn may_generate_continuous_effects(&self) -> bool {
+        false
+    }
+
     fn display(&self) -> String {
         "Play with the top card of your library revealed.".to_string()
     }
@@ -5228,6 +5244,7 @@ impl StaticAbilityKind for AllPlayersLookAtYourTopLibraryCard {
 pub struct ControllerPlaysWithHandRevealed;
 impl StaticAbilityKind for ControllerPlaysWithHandRevealed {
     fn id(&self) -> StaticAbilityId { StaticAbilityId::ControllerPlaysWithHandRevealed }
+    fn may_generate_continuous_effects(&self) -> bool { false }
     fn display(&self) -> String { "Play with your hand revealed.".into() }
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
