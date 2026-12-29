@@ -696,6 +696,17 @@ pub(crate) struct IndexedReplacementEffects {
     >,
 }
 
+/// Whether replacement matching for `kind` also asks zone-change matchers
+/// (entries and discards are re-asked as zone changes during event processing).
+pub(crate) fn event_kind_includes_zone_change(kind: crate::events::EventKind) -> bool {
+    matches!(
+        kind,
+        crate::events::EventKind::ZoneChange
+            | crate::events::EventKind::EnterBattlefield
+            | crate::events::EventKind::Discard
+    )
+}
+
 impl IndexedReplacementEffects {
     fn index(
         &self,
@@ -724,6 +735,7 @@ impl IndexedReplacementEffects {
         if let Some(positions) = self.index().get(&kind) {
             return positions.clone();
         }
+        let include_zone_change = event_kind_includes_zone_change(kind);
         let positions: std::sync::Arc<[u32]> = self
             .effects
             .iter()
@@ -731,7 +743,8 @@ impl IndexedReplacementEffects {
             .filter(|(_, effect)| {
                 effect.matcher.as_ref().is_some_and(|matcher| {
                     matcher.may_match_event_kind(kind)
-                        || matcher.may_match_event_kind(crate::events::EventKind::ZoneChange)
+                        || (include_zone_change
+                            && matcher.may_match_event_kind(crate::events::EventKind::ZoneChange))
                 })
             })
             .map(|(position, _)| position as u32)

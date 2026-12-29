@@ -2892,10 +2892,12 @@ fn find_applicable_trait_replacements(
     // unrelated replacement. Entries and discards are also re-asked as zone
     // changes below, so a zone-change matcher stays a candidate for them.
     let kind = event.kind();
+    let include_zone_change = crate::replacement::event_kind_includes_zone_change(kind);
     let may_observe = |effect: &ReplacementEffect| {
         effect.matcher.as_ref().is_some_and(|matcher| {
             matcher.may_match_event_kind(kind)
-                || matcher.may_match_event_kind(crate::events::EventKind::ZoneChange)
+                || (include_zone_change
+                    && matcher.may_match_event_kind(crate::events::EventKind::ZoneChange))
         })
     };
     // Registered effects first (from the manager's per-kind index, in

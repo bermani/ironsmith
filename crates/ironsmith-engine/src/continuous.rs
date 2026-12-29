@@ -8813,7 +8813,7 @@ fn apply_modification_to_chars(
             toughness,
             sublayer,
         } if *sublayer == PtSublayer::CharacteristicDefining => {
-            chars.power = Some(layer_resolution::resolve_characteristic_value_direct_for_recipient(
+            let p = layer_resolution::resolve_characteristic_value_direct_for_recipient(
                 power,
                 objects,
                 effects,
@@ -8826,21 +8826,26 @@ fn apply_modification_to_chars(
                 &mut numeric_range_error,
                 &mut numeric_choice_error,
                 effect.originating_ability.as_ref().map(|origin|&origin.ability),
-            ));
-            chars.toughness = Some(layer_resolution::resolve_characteristic_value_direct_for_recipient(
-                toughness,
-                objects,
-                effects,
-                battlefield,
-                commanders,
-                effect_source,
-                object.id,
-                effect_controller,
-                game,
-                &mut numeric_range_error,
-                &mut numeric_choice_error,
-                effect.originating_ability.as_ref().map(|origin|&origin.ability),
-            ));
+            );
+            chars.power = Some(p);
+            chars.toughness = Some(if toughness == power {
+                p
+            } else {
+                layer_resolution::resolve_characteristic_value_direct_for_recipient(
+                    toughness,
+                    objects,
+                    effects,
+                    battlefield,
+                    commanders,
+                    effect_source,
+                    object.id,
+                    effect_controller,
+                    game,
+                    &mut numeric_range_error,
+                    &mut numeric_choice_error,
+                    effect.originating_ability.as_ref().map(|origin|&origin.ability),
+                )
+            });
         }
 
         // Layer 7b: Setting P/T

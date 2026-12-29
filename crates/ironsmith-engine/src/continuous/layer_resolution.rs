@@ -1742,6 +1742,41 @@ impl BaselineScope {
 /// naming `Hand` and `Library`, and those zones come back in here. A filter
 /// that names no zone at all is unrestricted rather than implicitly a
 /// battlefield filter, so it gives up the narrowing instead of guessing.
+fn add_filter_to_baseline_scope(
+    filter: &ObjectFilter,
+    source: ObjectId,
+    scope: &mut BaselineScope,
+) -> bool {
+    if filter_requires_layered_clone_fallback(filter) {
+        return false;
+    }
+    if let Some(id) = filter.specific {
+        if !scope.ids.contains(&id) {
+            scope.ids.push(id);
+        }
+        return true;
+    }
+    if filter.source {
+        if !scope.ids.contains(&source) {
+            scope.ids.push(source);
+        }
+        return true;
+    }
+    if let Some(zone) = filter.zone {
+        if !scope.zones.contains(&zone) {
+            scope.zones.push(zone);
+        }
+        return true;
+    }
+    if !filter.any_of.is_empty() {
+        return filter
+            .any_of
+            .iter()
+            .all(|branch| add_filter_to_baseline_scope(branch, source, scope));
+    }
+    false
+}
+
 pub(super) fn baseline_scope(effects: &[ContinuousEffect]) -> BaselineScope {
     let mut scope = BaselineScope {
         everything: false,
@@ -1755,6 +1790,14 @@ pub(super) fn baseline_scope(effects: &[ContinuousEffect]) -> BaselineScope {
             && !scope.ids.contains(&effect.source_controller_context_host())
         {
             scope.ids.push(effect.source_controller_context_host());
+        }
+        if let EffectSourceType::Resolution { locked_targets } = &effect.source_type {
+            for &id in locked_targets {
+                if !scope.ids.contains(&id) {
+                    scope.ids.push(id);
+                }
+            }
+            continue;
         }
         match &effect.applies_to {
             // An attachment names itself here; whatever it is attached to is a
@@ -1771,17 +1814,12 @@ pub(super) fn baseline_scope(effects: &[ContinuousEffect]) -> BaselineScope {
                 }
             }
             EffectTarget::AllPermanents | EffectTarget::AllCreatures => {}
-            EffectTarget::Filter(filter) => match filter.zone {
-                Some(zone) => {
-                    if !scope.zones.contains(&zone) {
-                        scope.zones.push(zone);
-                    }
-                }
-                None => {
+            EffectTarget::Filter(filter) => {
+                if !add_filter_to_baseline_scope(filter, effect.source, &mut scope) {
                     scope.everything = true;
                     return scope;
                 }
-            },
+            }
         }
     }
     scope
