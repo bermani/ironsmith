@@ -28,6 +28,7 @@
 - **Inner-loop guards, late-grant filter, mana replacement index & optional-cost fast path** (`8549c8666`): Adds `replacement_publication_is_current`, indexed mana replacement program using `GameState::object_filter_is_tap_sensitive`, `can_exclude_providers` fast path in `granted_optional_spell_costs`, and additional inner-loop cooperative deadline checks.
 - **Effect-free gate scope, lazy/cached mandatory-loop hashing & layer guard skips** (`010a30a15`): Keeps `effect_free_gate_open` active when face-down cards are outside battlefield/stack or permanents are phased out (excluding them per-object and skipping phased-out permanents in replacement scanning); switches mandatory-loop trigger observation to lazy matching with `Weak`-validated `Arc` fingerprint caches in `events/raw_event.rs` and a monotonic `stack_edit_epoch` prefix cache (preserving deferred state triggers); skips no-op `publish_early` / `guards[idx].update` clones in `continuous.rs` and narrows `validate_final_pt_characteristics` when no continuous effects exist.
 - **Mana-source fast rejection, affordability/snapshot caching & dependency-sort trimming** (`be79312d1`): Fast-rejects tap-only mana abilities on tapped or tap-blocked permanents with a single tap-source path and `is_summoning_sick`-first ordering; refines `non_pt_effects_for_count` to drop P/T effects when layer 1–6 conditions are P/T-independent; pre-filters `effect_output_changed` and caches per-round dependency evaluation; batches thread-local `LayerBatchGuard` frames; adds `ObjectSnapshot::fingerprint` (`Weak`-validated `FxHashMap` caches of `DefaultHasher` digests, including `class_level`) reused across mandatory-loop and raw-event hashing; gates exile cast/grant scans on `DerivedGameView::card_may_have_active_grants_in_zone`; and deduplicates interchangeable battlefield activation affordability checks via a per-context `BattlefieldAbilityContext::affordability_cache`.
+- **Continuous validation narrowing, dependency cloning & mana-planning memos** (`af180df23`): Narrows `validate_final_pt_characteristics` when no active continuous effect can alter P/T, card types, text-change domain, or non-plan abilities (avoiding incomplete clean-cache seeding); guards `finite_fixed_production_is_insufficient` against active mana modifiers; skips redundant `remaining_mana_is_unpayable` checks after a clean-root affordability pass; uses `has_mana_modifying_replacements` in `collapse_interchangeable_choices`; adds dirty-safe `RuntimeCacheState` memos for `player_mana_life_payments` and `compute_tally_supply`; caches 32-mask `BASIC_MASKS` and batches `LayerBatchGuard::update_batch()` in `Layer::Ability`; and adds `value_reads_only_source_chars()` / `single_object_after()` to skip full `applied_baseline` map clones in `dependency.rs`.
 - **4-player hotpaths microbenchmark** (`b7d0ff679`): Adds `crates/ironsmith-engine/benches/multiplayer_hotpaths.rs`.
 
 ### Opt-In `perf-counters` Cargo Feature
@@ -50,21 +51,21 @@ Measured with an external 4-player Commander simulation harness (separate from t
 
 | 4-Player Pod Profile | Before (`ms/turn`) | After (`ms/turn`) | Speedup | Replacement Scans/Turn | Notes |
 | :--- | ---: | ---: | ---: | :---: | :--- |
-| Graveyard / sacrifice (`60s` clock) | `2,558.2` | `273.5` | **`9.35×`** | `186,359.0 → 426.8` (`436.6×` drop) | `12.31s` clean finish (`45t`, `100.0%` gate) |
-| Mono-white aggro (`60s` clock) | `139.9` | `61.6` | **`2.27×`** | `5,466.4 → 155.3` (`35.2×` drop) | `2.28s` clean finish (`37t`, `100.0%` gate) |
-| Token / artifact midrange (`60s` clock) | `613.1` | `228.2` | **`2.69×`** | `24,211.6 → 1,641.3` (`14.8×` drop) | `5.48s` clean finish (`24t`, `100.0%` gate) |
-| Lands / graveyard, seed A (`15s` clock) | `1,282.0` | `455.2` | **`2.82×`** | `760.3` | Clock overrun `+19.6s → +21ms` (`100.0%` gate) |
-| Lands / graveyard, seed B (`15s` clock) | `1,116.7` | `357.6` | **`3.12×`** | `1,077.0` (`1.19×` drop vs prior pass) | Clock overrun `+33.0s → +735ms` (`44t`, `100.0%` gate) |
-| Flash / instant-speed control (`60s` clock, post-sync 67t) | `237.9` (synced base) | `216.4` | **`1.10×`** | — | `14.50s` clean finish (`67t`, `100.0%` gate) |
-| Mixed 4P pods (post-sync `ce021427b` vs `be79312d1`) | `45.1s` / `82.2s` | `23.0s` / `67.8s` | **`1.96×` / `1.21×`** | — | Clean finishes (`43t` / `48t`, `100.0%` gate) |
-| Mass land recursion (`60s` clock) | `>120s` hang | `1,876.3` | **hang fixed** | `2,266.4` | Clean deadline exit at `60,041ms`; **`1.59×` more layer evals** vs synced base (`3.97M → 6.29M`) inside `60s` |
+| Graveyard / sacrifice (`60s` clock) | `2,558.2` | `261.1` | **`9.80×`** | `186,359.0 → 426.8` (`436.6×` drop) | `11.75s` clean finish (`45t`, `100.0%` gate) |
+| Mono-white aggro (`60s` clock) | `139.9` | `57.4` | **`2.44×`** | `5,466.4 → 155.3` (`35.2×` drop) | `2.12s` clean finish (`37t`, `100.0%` gate) |
+| Token / artifact midrange (`60s` clock) | `613.1` | `201.7` | **`3.04×`** | `24,211.6 → 1,641.3` (`14.8×` drop) | `4.84s` clean finish (`24t`, `100.0%` gate); `layer_objs` `1.27M → 237K` (`5.35×` drop) |
+| Lands / graveyard, seed A (`15s` clock) | `1,282.0` | `484.3` | **`2.65×`** | `760.3` | `15s` clock-capped (`31t`, `100.0%` gate) |
+| Lands / graveyard, seed B (`15s` clock) | `1,116.7` | `367.1` | **`3.04×`** | `1,077.0` | `15s` clock-capped (`41t`, `100.0%` gate) |
+| Flash / instant-speed control (`60s` clock, post-sync 67t) | `237.9` (synced base) | `209.1` | **`1.14×`** | — | `14.01s` clean finish (`67t`, `100.0%` gate) |
+| Mixed 4P pods (post-sync `ce021427b` vs `af180df23`) | `45.1s` / `82.2s` | `19.1s` / `61.0s` | **`2.36×` / `1.35×`** | — | Clean finishes (`43t` / `48t`, `100.0%` gate) |
+| Mass land recursion (`60s` clock) | `>120s` hang | `1,875.3` | **hang fixed** | `2,266.4` | Clean deadline exit at `60,008ms`; `+6.3%` more layer evals vs prior pass (`6.46M → 6.87M`) inside `60s` |
 
-Mixed 4-player pod throughput prior to `be79312d1` (`--threads 4 --clock 150 --max-turns 80`, 8 games):
-- **`8/8` clean finishes (`0.0%` timeout rate)**
-- **`6.09 games/min`** (`78.91s` total wall clock)
-- **`700.86 ms/turn`**, **`514.5 MB` peak RSS**
+Mixed 4-player pod throughput on `af180df23` (`--threads 4 --clock 150 --max-turns 80`, 8 games):
+- **`8/8` clean finishes (`0.0%` timeout rate, `100.0%` gate, `0` unpayable fallback scans)**
+- **`10.56 games/min`** (`45.48s` wall clock; up from `6.09 g/min` / `78.91s`, **`1.73×`**)
+- **`408.48 ms/turn`** (down from `700.86`), **`1,396.4 MB` peak RSS**
 
-Commit `010a30a15` keeps `effect_free_gate_open` at **`100.0%` (`0` closed, `0` unpayable fallback scans)** across all profiled pods (including a `7.99×` replacement-scan drop on face-down exile boards), and `be79312d1` cuts `mandatory_hash_stack_entry` by another `10.5×` on trigger-heavy stacks (`3,450 → 327 ms`).
+Commit `010a30a15` keeps `effect_free_gate_open` at **`100.0%` (`0` closed, `0` unpayable fallback scans)** across all profiled pods (including a `7.99×` replacement-scan drop on face-down exile boards), `be79312d1` cuts `mandatory_hash_stack_entry` by another `10.5×` on trigger-heavy stacks (`3,450 → 327 ms`), and `af180df23` cuts validation `layer_objs` by `5.35×` on token/artifact midrange and eliminates redundant `applied_baseline` map clones in `dependency.rs`.
 
 ---
 
