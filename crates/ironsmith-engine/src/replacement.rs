@@ -1846,9 +1846,12 @@ mod tests {
         );
         let check = |manager: &ReplacementEffectManager| {
             for kind in [EventKind::EnterBattlefield, EventKind::Damage, EventKind::Draw] {
+                let include_zone_change = event_kind_includes_zone_change(kind);
                 let expected: Vec<u32> = manager.effects().iter().enumerate()
                     .filter(|(_, effect)| effect.matcher.as_ref().is_some_and(|matcher| {
-                        matcher.may_match_event_kind(kind) || matcher.may_match_event_kind(EventKind::ZoneChange)
+                        matcher.may_match_event_kind(kind)
+                            || (include_zone_change
+                                && matcher.may_match_event_kind(EventKind::ZoneChange))
                     }))
                     .map(|(position, _)| position as u32)
                     .collect();
