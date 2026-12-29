@@ -449,3 +449,27 @@ action [on …] as follows: […]", "have X perform the Y action").
 | Reference-key sites | 1,296 | 1,270 | 1,274 |
 | `EffectAst` variants | 73 | 69 | 69 |
 | `PredicateAst` variants | 91 | 88 | 88 |
+
+## 2026-12-28: budgets after the ruling-discrepancy fixes
+
+9566f5b24 ("Fix ruling discrepancies and engine errors") added parser readers
+for wording the rulings audit found misread, without moving the exact-count
+gates. Measured on that commit:
+
+| Audit | Previous budget | Measured | Action |
+| --- | --- | --- | --- |
+| Manual-parser sections | 1,748 | 1,757 | raised |
+| First-match ladders | 210 | 211 | raised |
+| Reference-key sites | 1,274 | 1,282 | raised |
+
+890a1b3eb9 ("Fix remaining ruling discrepancies and test failures") added further
+readers for the last misread wordings. Measured after its follow-up fixes:
+
+| Audit | Previous budget | Measured | Action |
+| --- | --- | --- | --- |
+| Manual-parser sections | 1,757 | 1,761 | raised |
+| Reference-key sites | 1,282 | 1,287 | raised |
+
+`parse_emblem_ability_tokens` no longer lexes, so it left the relexing list.
+
+The raises are explicit migration debt. No audit logic changed.

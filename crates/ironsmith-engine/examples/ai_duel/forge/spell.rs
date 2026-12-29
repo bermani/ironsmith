@@ -511,6 +511,21 @@ impl Plan {
             }
             return;
         }
+        // Endure picks counters or a Spirit on resolution, so it has no
+        // announced modes, but either outcome can justify the spell.
+        if let Some(menu) = e.downcast_ref::<ironsmith::effects::ChooseModeEffect>()
+            && menu.endure
+        {
+            self.mode_range = Some((1, 1));
+            for mode in &menu.modes {
+                let mut branch = Self::default();
+                for child in &mode.effects {
+                    branch.visit(child, depth + 1)
+                }
+                self.modes.push(branch);
+            }
+            return;
+        }
         if let Some(each) = e.downcast_ref::<ironsmith::effects::ForPlayersEffect>() {
             self.each_opponent |= each.filter == ironsmith::PlayerFilter::Opponent;
             self.each_player |= each.filter == ironsmith::PlayerFilter::Any;
@@ -914,7 +929,10 @@ fn leading_effect(program: &ResolutionProgram) -> Option<&Effect> {
         }
         let e = cards::instruction(e);
         match e.0.effect_kind() {
-            K::TargetOnlyEffect | K::TagTriggeringObjectEffect => None,
+            // Naming the affected set is not an action either.
+            K::TargetOnlyEffect
+            | K::TagTriggeringObjectEffect
+            | K::TagMatchingObjectsEffect => None,
             K::ExecuteWithSourceEffect => first(
                 &e.downcast_ref::<ironsmith::effects::ExecuteWithSourceEffect>()?
                     .effect,

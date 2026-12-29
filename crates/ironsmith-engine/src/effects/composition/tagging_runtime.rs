@@ -29,6 +29,7 @@ pub(crate) struct TaggedRuntimeState {
     pub(crate) outcome_only: bool,
     result_object_reference: bool,
     tagged_battlefield_entry: bool,
+    returned_to_hand: bool,
     /// The pre-snapshots are a bounded choice's whole candidate pool and the
     /// player could leave some of it unchosen, so the pool itself is never
     /// the instruction's result.
@@ -108,13 +109,29 @@ fn capture_effect_snapshots_with_provenance(
     effect: &Effect,
     ctx: &ExecutionContext,
 ) -> (Vec<ObjectSnapshot>, bool, bool) {
+    // An all-objects shuffle identifies every original without a
+    // selection. Its result contains the new library IDs, so capture the
+    // battlefield incarnations before the simultaneous proposal commits.
+    let mut action = effect;
+    while let Some(wrapper) = action.downcast_ref::<crate::effects::WithIdEffect>() {
+        action = &wrapper.effect;
+    }
+    if let Some(shuffle) = action.downcast_ref::<crate::effects::ShuffleObjectsIntoLibraryEffect>()
+        && shuffle.target.is_all()
+        && let Ok(ids) = resolve_objects_from_spec(game, &shuffle.target, ctx)
+    {
+        let snapshots = ids.into_iter()
+            .filter_map(|id| snapshot_for_object_reference(game, ctx, id)).collect();
+        return (snapshots, false, false);
+    }
     // "Those creatures" following damage to each matching permanent refers
     // to the set instructed to take damage, even if some damage is prevented.
     let explicit_target_spec = effect.0.get_target_spec().or_else(|| {
         effect.downcast_ref::<crate::effects::DealDamageEffect>()
             .map(|damage| &damage.target)
             .filter(|spec| spec.is_all())
-    });
+    }).or_else(|| effect.downcast_ref::<crate::effects::DestroyEffect>()
+        .map(|destroy| &destroy.spec).filter(|spec| spec.is_all()));
     if let Some(spec) = explicit_target_spec.filter(|spec| spec.is_target()) {
         if effect.downcast_ref::<crate::effects::DealDamageEffect>().is_some() {
             let targets = crate::effects::helpers::matching_object_targets_for_spec(game, spec, ctx);
@@ -233,10 +250,13 @@ pub(crate) fn capture_tagged_runtime_state(
         retain_selected_target: effect
             .downcast_ref::<crate::effects::DestroyEffect>()
             .is_some_and(|destroy| destroy.spec.is_target())
+            || effect.downcast_ref::<crate::effects::RegenerateEffect>()
+                .is_some_and(|regenerate| regenerate.target.is_target())
             || damage_reference
             || targeted_spells,
         stable_id_fallback: capture_stable_id_fallback(game, effect, ctx),
         pre_snapshots_are_choice_pool,
+        returned_to_hand: effect.downcast_ref::<crate::effects::ReturnToHandEffect>().is_some(),
         bounded_choice_mark: (
             ctx.get_tagged_all(BOUNDED_CHOICE_TAG).map_or(0, Vec::len),
             ctx.tagged_players.get(BOUNDED_CHOOSERS_TAG).map_or(0, Vec::len),
@@ -304,7 +324,14 @@ fn tag_instruction_result(
         ctx.set_tagged_objects(graveyard_result_tag(&tag), arrivals);
     }
     if state.collective_destruction {
-        ctx.set_tagged_objects(tag, outcome.affected_object_memory().unwrap_or_default().to_vec());
+        // The antecedent of “their total power” is the instructed set,
+        // including survivors. “Destroyed this way” uses action memory.
+        let objects = if !state.outcome_only && !state.pre_snapshots.is_empty() {
+            state.pre_snapshots
+        } else {
+            outcome.affected_object_memory().unwrap_or_default().to_vec()
+        };
+        ctx.set_tagged_objects(tag, objects);
         return;
     }
     // A move exports the new incarnation for subsequent operations. Historical
@@ -346,7 +373,9 @@ fn tag_instruction_result(
             TagKey::from(format!("__pre_move_history__{}", tag.as_str())),
             departed.clone(),
         );
-        if state.preserve_departure_lki && !state.outcome_only {
+        // A group can contain both a destroyed target and a target
+        // saved by a shield. "Those permanents" still refers to both.
+        if state.preserve_departure_lki && !state.outcome_only && !state.retain_selected_target {
             ctx.set_tagged_objects(tag, departed);
             return;
         }
@@ -461,6 +490,17 @@ fn tag_instruction_result(
         }
     }
 
+    // A redirected permanent still counts as returned (CR 118.11), but a
+    // later instruction must not follow it to where it went instead.
+    let redirected_return = |snapshot: &ObjectSnapshot| {
+        state.returned_to_hand
+            && !state.outcome_only
+            && game
+                .find_object_by_stable_id(snapshot.stable_id)
+                .and_then(|id| game.object(id))
+                .is_some_and(|object| object.zone != Zone::Hand && object.zone != snapshot.zone)
+    };
+
     // Decision hints describe candidates, not the objects actually selected.
     // Resolve these from exact instruction facts before a destination-based
     // fallback: a replacement may redirect some or all selected objects.
@@ -536,6 +576,7 @@ fn tag_instruction_result(
                     .is_some_and(|object| object.zone == fallback.zone)
             });
         }
+        snapshots.retain(|snapshot| !redirected_return(snapshot));
         let mut distinct_snapshots = HashSet::new();
         snapshots.retain(|snapshot| distinct_snapshots.insert(snapshot.object_id));
         ctx.set_tagged_objects(tag, snapshots);
@@ -595,6 +636,7 @@ fn tag_instruction_result(
             })
             .flatten()
             .filter(|memory| seen.insert(memory.object_id))
+            .filter(|memory| !redirected_return(memory))
             .map(|memory| memory.clone())
             .collect::<Vec<_>>();
         if !snapshots.is_empty() {

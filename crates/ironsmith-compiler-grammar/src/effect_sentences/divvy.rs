@@ -129,6 +129,19 @@ fn parse_cross_zone_target_swap(
         effect: Box::new(EffectAst::subject_verb_explicit_target_only(target)),
         tag: crate::tag::TagRef::of(tag.clone()),
     };
+    // The same player returns the card, so it enters under that player's
+    // control (CR 110.2a).
+    let mut returned = EffectAst::subject_verb_return_to_battlefield(
+        TargetAst::Tagged(crate::tag::TagRef::of(second_tag.key.clone()), None),
+        false,
+        false,
+        false,
+        ReturnControllerAst::Preserve,
+        None,
+    );
+    if let EffectAst::SubjectVerb(instruction) = &mut returned {
+        instruction.subject.player = PlayerAst::ThatPlayerOrTargetController;
+    }
     Ok(Some(vec![
         declare_target(
             TargetAst::Object(first_filter, first_span, first_ref),
@@ -152,14 +165,7 @@ fn parse_cross_zone_target_swap(
                         None,
                     )),
                 ),
-                EffectAst::subject_verb_return_to_battlefield(
-                    TargetAst::Tagged(crate::tag::TagRef::of(second_tag.key.clone()), None),
-                    false,
-                    false,
-                    false,
-                    ReturnControllerAst::Preserve,
-                    None,
-                ),
+                returned,
             ],
             if_false: Vec::new(),
         }),
@@ -645,19 +651,7 @@ fn try_parse_divvy_sentence_sequence_program(
     }
 
     if shape == DivvySequenceShape::PermanentPilesSacrifice {
-        return Ok(Some(vec![
-            EffectAst::ObjectChoices(ObjectChoiceEffectAst::ChooseObjects {
-                filter: ObjectFilter::permanent().controlled_by(PlayerFilter::target_player()),
-                count: ChoiceCount::any_number(),
-                count_value: None,
-                player: PlayerAst::Target,
-                tag: crate::tag::CompilerReferenceTag::DivvyChosen.bind(),
-            }),
-            EffectAst::subject_verb_sacrifice_all(
-                PlayerAst::Target,
-                ObjectFilter::tagged(crate::tag::CompilerReferenceTag::DivvyChosen.bind()),
-            ),
-        ]));
+        return Ok(Some(fixed_binary_piles::sacrifice_permanent_pile()));
     }
 
     if shape == DivvySequenceShape::DefendingCreaturePilesBlock {
@@ -757,82 +751,7 @@ fn try_parse_divvy_sentence_sequence_program(
             })
             .map_or(first_sentence, |split| &first_sentence[..split]);
         let mut effects = parse_effect_sentence_sequence(first_effect_tokens)?;
-        effects.extend(vec![
-            EffectAst::subject_verb_tag_matching_objects(
-                ObjectFilter::tagged(crate::tag::CompilerReferenceTag::It.bind()),
-                vec![Zone::Exile],
-                crate::tag::CompilerReferenceTag::DivvySource.bind(),
-            ),
-            EffectAst::ObjectChoices(ObjectChoiceEffectAst::ChooseObjectsAcrossZones {
-                optional_search_zones: false,
-                filter: ObjectFilter::tagged(crate::tag::CompilerReferenceTag::DivvySource.bind()),
-                count: ChoiceCount::any_number(),
-                count_value: None,
-                player: PlayerAst::You,
-                tag: crate::tag::CompilerReferenceTag::DivvyPile.bind(),
-                zones: vec![Zone::Exile],
-                search_mode: None,
-            }),
-            EffectAst::Conditionals(ConditionalEffectAst::UnlessAction {
-                player: PlayerAst::Opponent,
-                effects: vec![
-                    EffectAst::subject_verb_move_to_zone(
-                        TargetAst::Tagged(crate::tag::CompilerReferenceTag::DivvyPile.bind(), None),
-                        Zone::Graveyard,
-                        false,
-                        ReturnControllerAst::Preserve,
-                        false,
-                        None,
-                    ),
-                    EffectAst::ForEach(ForEachEffectAst::ForEachTagged {
-                        tag: crate::tag::CompilerReferenceTag::DivvySource.bind(),
-                        effects: vec![EffectAst::Conditionals(ConditionalEffectAst::Conditional {
-                            predicate: membership_predicate_for_iterated_object(
-                                crate::tag::CompilerReferenceTag::DivvyPile,
-                            ),
-                            if_true: Vec::new(),
-                            if_false: vec![EffectAst::subject_verb_move_to_zone(
-                                TargetAst::Tagged(
-                                    crate::tag::CompilerReferenceTag::It.bind(),
-                                    None,
-                                ),
-                                Zone::Hand,
-                                false,
-                                ReturnControllerAst::Preserve,
-                                false,
-                                None,
-                            )],
-                        })],
-                    }),
-                ],
-                alternative: vec![
-                    EffectAst::subject_verb_return_to_hand(
-                        TargetAst::Tagged(crate::tag::CompilerReferenceTag::DivvyPile.bind(), None),
-                        false,
-                    ),
-                    EffectAst::ForEach(ForEachEffectAst::ForEachTagged {
-                        tag: crate::tag::CompilerReferenceTag::DivvySource.bind(),
-                        effects: vec![EffectAst::Conditionals(ConditionalEffectAst::Conditional {
-                            predicate: membership_predicate_for_iterated_object(
-                                crate::tag::CompilerReferenceTag::DivvyPile,
-                            ),
-                            if_true: Vec::new(),
-                            if_false: vec![EffectAst::subject_verb_move_to_zone(
-                                TargetAst::Tagged(
-                                    crate::tag::CompilerReferenceTag::It.bind(),
-                                    None,
-                                ),
-                                Zone::Graveyard,
-                                false,
-                                ReturnControllerAst::Preserve,
-                                false,
-                                None,
-                            )],
-                        })],
-                    }),
-                ],
-            }),
-        ]);
+        effects.extend(fixed_binary_piles::return_exiled_pile_to_hand());
         return Ok(Some(effects));
     }
 
@@ -1007,6 +926,7 @@ fn try_parse_divvy_sentence_sequence_program(
         for sentence in &sentences[..lead_sentences] {
             effects.extend(parse_effect_sentence_lexed(sentence.lowered())?);
         }
+        let lead_len = effects.len();
         effects.push(EffectAst::subject_verb_tag_matching_objects(
             ObjectFilter::tagged(crate::tag::CompilerReferenceTag::It.bind()),
             pool.zones(),
@@ -1055,6 +975,17 @@ fn try_parse_divvy_sentence_sequence_program(
                 PlayerAst::You,
                 SubjectVerbActionAst::Library(LibraryActionAst::ShuffleLibrary),
             ));
+        }
+        // "If you do, reveal those cards." The opponent's choice, both
+        // destinations and the shuffle belong to that same search branch.
+        let mut follow_up = effects.split_off(lead_len);
+        if let Some(EffectAst::Conditionals(ConditionalEffectAst::IfResult {
+            predicate: crate::cards::builders::IfResultPredicate::Did,
+            effects: accepted,
+        })) = effects.last_mut() {
+            accepted.append(&mut follow_up);
+        } else {
+            effects.append(&mut follow_up);
         }
         return Ok(Some(effects));
     }

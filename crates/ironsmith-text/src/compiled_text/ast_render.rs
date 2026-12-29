@@ -13332,7 +13332,7 @@ fn describe_consult_matches_cast_one_hand_one_rest_bottom(effects: &[Effect]) ->
         || keep.zone != Zone::Hand
         || !matches!(&keep.target, ChooseSpec::Tagged(tag) if *tag == keep_choice.tag)
         || rest.tag != consult.all_tag
-        || rest.keep_tagged.is_some()
+        || rest.keep_tagged.as_ref() != Some(&consult.match_tag)
         || rest.player != PlayerFilter::You
     {
         return None;
@@ -23135,6 +23135,8 @@ fn new_line_tagged_target_grant_reference(
 pub(super) fn describe_resolution_program(
     program: &crate::resolution::ResolutionProgram,
 ) -> String {
+    let view = super::render_effects::presentation_view_program(program);
+    let program = view.as_ref().unwrap_or(program);
     super::normalize_common::with_source_exiled_this_way_noun(
         program_exiled_object_noun(program),
         || {
@@ -26694,9 +26696,13 @@ fn describe_counter_removal_empty_result_otherwise_mana_program(
         return None;
     };
     let otherwise = otherwise_root.downcast_ref::<crate::effects::IfEffect>()?;
-    if otherwise.condition != empty_with_id.id
-        || otherwise.predicate != EffectPredicate::DidNotHappen
-        || !otherwise.else_.is_empty()
+    // "Otherwise" is either the inverse of the empty branch or, once both
+    // branches read the same removal, the case where that removal happened.
+    let is_otherwise = (otherwise.condition == empty_with_id.id
+        && otherwise.predicate == EffectPredicate::DidNotHappen)
+        || (otherwise.condition == remove_with_id.id
+            && otherwise.predicate == EffectPredicate::Happened);
+    if !is_otherwise || !otherwise.else_.is_empty()
     {
         return None;
     }
@@ -30867,6 +30873,20 @@ fn describe_rendered_optional_zone_rewrite_self_replacement(
         let [replacement_effect] = replacement_effects else {
             return None;
         };
+        // The replacement repeats the whole search and offers the
+        // battlefield once the card is found.
+        if let Some(repeated) = replacement_effect.downcast_ref::<crate::effects::TaggedEffect>()
+            && let Some(replacement) = repeated
+                .effect
+                .downcast_ref::<crate::effects::SearchLibraryEffect>()
+        {
+            let expected = search.clone().with_alternative_destination(Zone::Battlefield);
+            return (search.destination == Zone::Hand
+                && search.reveal
+                && repeated.tag == searched.tag
+                && *replacement == expected)
+                .then_some(());
+        }
         let may = replacement_effect.downcast_ref::<crate::effects::MayEffect>()?;
         if may.decider.as_ref() != Some(&PlayerFilter::You) {
             return None;
@@ -32707,6 +32727,12 @@ fn describe_searched_exile_opponent_remainder_cast(
         Some(ironsmith_core::SearchResultReferenceSurface::It);
     expected_search.search_top_in_any_order_surface = Some(false);
     if *search != expected_search { return None; }
+    // The pick and the remainder both use the cards as they exist in exile.
+    let (exiled_tag, exile_each_effect) = match exile_each_effect.downcast_ref::<crate::effects::TaggedEffect>() {
+        Some(exiled) if exiled.outcome_only => return None,
+        Some(exiled) => (&exiled.tag, exiled.effect.as_ref()),
+        None => (&search.tag, exile_each_effect),
+    };
     let exile_each = exile_each_effect.downcast_ref::<crate::effects::ForEachTaggedEffect>()?;
     let [exile_effect] = exile_each.effects.as_slice() else { return None; };
     let exile = exile_effect.downcast_ref::<crate::effects::MoveToZoneEffect>().filter(crate::effect_text_shared::is_plain_move)?;
@@ -32722,7 +32748,7 @@ fn describe_searched_exile_opponent_remainder_cast(
         PlayerFilter::You, PlayerFilter::Opponent, chooser.tag.clone(),
     ) { return None; }
     let pick = pick_effect.downcast_ref::<crate::effects::ChooseObjectsEffect>()?;
-    let mut picked_filter = ObjectFilter::tagged(search.tag.clone());
+    let mut picked_filter = ObjectFilter::tagged(exiled_tag.clone());
     picked_filter.match_captured_public_destination = true;
     let expected_pick = crate::effects::ChooseObjectsEffect::new(
         picked_filter, crate::effect::ChoiceCount::exactly(1),
@@ -32750,7 +32776,7 @@ fn describe_searched_exile_opponent_remainder_cast(
     let [capture_effect, choose_cast_effect, cast_each_effect] = cast_segment.default_effects.as_slice() else { return None; };
     let capture = capture_effect.downcast_ref::<crate::effects::TagMatchingObjectsEffect>()?;
     let expected_capture = crate::effects::TagMatchingObjectsEffect::new(
-        ObjectFilter::tagged(search.tag.clone()).in_zone(Zone::Exile),
+        ObjectFilter::tagged(exiled_tag.clone()).in_zone(Zone::Exile),
         capture.tag.clone(),
     ).in_zone(Zone::Exile).excluding_stable_cards_tagged(pick.tag.clone());
     if *capture != expected_capture { return None; }
@@ -32867,6 +32893,8 @@ fn describe_resolution_program_for_card(
     def: &CardDefinition,
     program: &crate::resolution::ResolutionProgram,
 ) -> String {
+    let view = super::render_effects::presentation_view_program(program);
+    let program = view.as_ref().unwrap_or(program);
     super::normalize_common::with_source_exiled_this_way_noun(
         program_exiled_object_noun(program),
         || {

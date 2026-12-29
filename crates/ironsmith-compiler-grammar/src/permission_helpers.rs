@@ -928,14 +928,29 @@ fn build_temporary_tagged_permission_effect(
             player,
             allow_land,
             without_paying_mana_cost,
-            mana_spend_mode,
-            surface,
+            mana_spend_mode.clone(),
+            surface.clone(),
         )
         .with_tagged_play_max_plays(max_plays)
     };
     let Some(mut filter) = filter else {
         return grant(crate::tag::TagRef::of(tag));
     };
+
+    // CR 601.3. "Cast [quality] spells" checks the face proposed for
+    // casting, while "[quality] cards" filters the objects in exile.
+    if !allow_land && tokens.iter().any(|token| token.is_any_word(&["spell", "spells"])) {
+        let mut effect = grant(crate::tag::TagRef::of(tag.clone()));
+        if let EffectAst::SubjectVerb(subject) = &mut effect
+            && let SubjectVerbActionAst::Grants(GrantActionAst::GrantPlayTaggedUntilEndOfTurn {
+                spell_filter, ..
+            }) = &mut subject.action
+        {
+            filter.zone = None;
+            *spell_filter = Some(filter);
+            return effect;
+        }
+    }
 
     // Both the ordinary play permission and the alternative-cost grant are
     // tag-scoped. Narrow the preceding exiled collection to the authored
@@ -2598,11 +2613,18 @@ pub(crate) fn parse_cast_with_tagged_mana_value_limit_clause_impl(
     // value" compares against the object established by the immediately
     // preceding instruction. Keep that relation typed instead of feeding the
     // word `or` to the ordinary object-filter union parser.
+    let words = token_word_refs(rest_tokens);
+    let (types, limit) = match words.as_slice() {
+        ["a", "spell", limit @ ..] => (vec![], limit),
+        ["an", "instant", "or", "sorcery", "spell", limit @ ..]
+        | ["an", "instant", "or", "sorcery", limit @ ..] => {
+            (vec![CardType::Instant, CardType::Sorcery], limit)
+        }
+        _ => (vec![], &words[words.len()..]),
+    };
     if matches!(
-        token_word_refs(rest_tokens).as_slice(),
+        limit,
         [
-            "a",
-            "spell",
             "with",
             "equal",
             "or",
@@ -2626,6 +2648,7 @@ pub(crate) fn parse_cast_with_tagged_mana_value_limit_clause_impl(
                 crate::tag::CompilerReferenceTag::It.bind(),
                 crate::filter::TaggedOpbjectRelation::ManaValueLteTagged,
             );
+        filter.card_types = types;
         filter.union_surface = filter.union_surface.with_equal_or_lesser_mana_value(true);
         return Ok(Some(
             EffectAst::may_cast_matching_spell_without_paying_mana_cost(
@@ -3564,7 +3587,7 @@ mod source_exile_duration_tests {
     }
 
     #[test]
-    fn narset_spell_pool_is_narrowed_before_play_and_free_cast_grants() {
+    fn narset_spell_restriction_is_checked_on_the_proposed_spell() {
         let text = "Until end of turn, you may cast noncreature spells from among those cards without paying their mana costs";
         let tokens = lex_line(text, 0).expect("permission should lex");
         let effect = parse_cast_or_play_tagged_clause(&tokens)
@@ -3572,9 +3595,12 @@ mod source_exile_duration_tests {
             .expect("permission should parse");
         let debug = format!("{effect:#?}");
         let compact = debug.split_whitespace().collect::<String>();
-        assert!(debug.contains("TagMatchingObjects"), "{debug}");
+        // CR 601.3: "noncreature spells" describes the face being cast, so
+        // the restriction belongs to the permission, not to the exiled pool.
+        assert!(!debug.contains("TagMatchingObjects"), "{debug}");
         assert!(
-            compact.contains("excluded_card_types:[Creature,Land,]"),
+            compact.contains("spell_filter:Some(")
+                && compact.contains("excluded_card_types:[Creature,Land,]"),
             "{debug}"
         );
         assert!(
