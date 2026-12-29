@@ -5284,6 +5284,9 @@ retain_original_types: false, retain_original_name: false,
                     stack.retain(|entry| entry.object_id != id || entry.is_ability);
                     removed |= stack.len() != before;
                 });
+                if removed {
+                    self.mark_stack_entries_edited();
+                }
             }
         }
         if removed {
@@ -6645,8 +6648,11 @@ retain_original_types: false, retain_original_name: false,
     /// object's calculation, so callers need not widen it to the board.
     pub(crate) fn effect_free_gate_open(&self) -> bool {
         crate::continuous::nested_regeneration_context(self).is_none()
-            && self.battlefield_flags.face_down.is_empty()
-            && self.battlefield_flags.phased_out.is_empty()
+            && !self.battlefield_flags.face_down.iter().any(|&id| {
+                self.object(id).is_some_and(|object| {
+                    matches!(object.zone, Zone::Battlefield | Zone::Stack)
+                })
+            })
             && self.commander_tracking.merged_permanents.is_empty()
             && self.effect_store.cant_effects.cant_gain_control.is_empty()
             && self
@@ -6676,6 +6682,8 @@ retain_original_types: false, retain_original_name: false,
             })
             || self.drawn_card_waits_for_announcement(id)
             || self.battlefield_flags.rooms_with_no_unlocked_door.contains(&id)
+            || self.is_phased_out(id)
+            || self.is_face_down(id)
     }
 
     pub(crate) fn effect_free_fingerprint(&self) -> crate::game_state::EffectFreeFingerprint {
@@ -9740,14 +9748,16 @@ impl EffectFreeView<'_> {
     /// Check even on a journal hit: a grant can arrive or expire without
     /// changing the recipient's allocation or its entry timestamp.
     pub(crate) fn covers(&self, object: &crate::object::Object) -> bool {
-        self.effects.is_empty()
-            || (self.game.local_layer_inputs(object.id)
-                && !self.game.effect_free_object_excluded(object.id)
-                && self.effects.iter().all(|effect| {
-                    crate::continuous::effect_target_definitely_excludes_object(
-                        effect, object, self.game.objects_map(),
-                    )
-                }))
+        !self.game.is_phased_out(object.id)
+            && !self.game.is_face_down(object.id)
+            && (self.effects.is_empty()
+                || (self.game.local_layer_inputs(object.id)
+                    && !self.game.effect_free_object_excluded(object.id)
+                    && self.effects.iter().all(|effect| {
+                        crate::continuous::effect_target_definitely_excludes_object(
+                            effect, object, self.game.objects_map(),
+                        )
+                    })))
     }
 
     /// The view has already compared the stored fingerprint with this

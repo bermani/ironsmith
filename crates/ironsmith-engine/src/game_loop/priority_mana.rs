@@ -6325,9 +6325,7 @@ fn apply_priority_pass(
             let resolved_signature = observes
                 .then(|| {
                     game.stack.last().and_then(|entry| {
-                        super::mandatory_loop::MandatoryProcedureObservation::from_stack_entry(
-                            game, entry,
-                        )
+                        state.mandatory_loop.observe_stack_entry(game, entry)
                     })
                 })
                 .flatten();
@@ -6353,9 +6351,15 @@ fn apply_priority_pass(
             // State triggers created at an instruction boundary can still
             // be in the deferred queue until the next priority checkpoint.
             // Include those in the loop proof, without draining them.
-            let deferred_states = game.effect_store.pending_trigger_entries.iter()
-                .filter(|entry| observes && entry.triggering_event.kind() == crate::events::EventKind::StateTrigger);
-            let queued_signatures = trigger_queue
+            let deferred_states = game
+                .effect_store
+                .pending_trigger_entries
+                .iter()
+                .filter(|entry| {
+                    observes
+                        && entry.triggering_event.kind() == crate::events::EventKind::StateTrigger
+                });
+            let queued_entries = trigger_queue
                 .entries
                 .iter()
                 .skip(if observes {
@@ -6363,16 +6367,10 @@ fn apply_priority_pass(
                 } else {
                     usize::MAX
                 })
-                .chain(deferred_states)
-                .map(|entry| {
-                    super::mandatory_loop::MandatoryProcedureObservation::from_trigger_entry(
-                        game, entry,
-                    )
-                })
-                .collect::<Vec<_>>();
+                .chain(deferred_states);
             if let Some(controllers) = state
                 .mandatory_loop
-                .observe_resolution(resolved_signature, queued_signatures)?
+                .observe_resolution_for_triggers(game, resolved_signature, queued_entries)?
             {
                 game.mark_mandatory_loop_draw_for(controllers);
                 perf.priority_result = "game_over".to_string();

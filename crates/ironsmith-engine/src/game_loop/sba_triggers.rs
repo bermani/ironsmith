@@ -1515,10 +1515,7 @@ pub(super) fn resolve_triggered_mana_abilities_with_outputs(
                 decision_maker,
                 trigger_queue,
             ) {
-                let resolved =
-                    super::mandatory_loop::MandatoryProcedureObservation::from_stack_entry(
-                        game, &entry,
-                    );
+                let resolved = mandatory_loop.observe_stack_entry(game, &entry);
                 let queued_before_resolution = trigger_queue.entries.len();
                 game.record_trigger_fired(trigger.source, trigger.trigger_identity);
                 outputs.extend(resolve_triggered_stack_entry_immediately_with_outputs(
@@ -1527,17 +1524,12 @@ pub(super) fn resolve_triggered_mana_abilities_with_outputs(
                     decision_maker,
                     entry,
                 )?);
-                let queued = trigger_queue
-                    .entries
-                    .iter()
-                    .skip(queued_before_resolution)
-                    .map(|entry| {
-                        super::mandatory_loop::MandatoryProcedureObservation::from_trigger_entry(
-                            game, entry,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                if let Some(controllers) = mandatory_loop.observe_resolution(resolved, queued)? {
+                let queued = if queued_before_resolution < trigger_queue.entries.len() {
+                    &trigger_queue.entries[queued_before_resolution..]
+                } else {
+                    &[]
+                };
+                if let Some(controllers) = mandatory_loop.observe_resolution_for_triggers(game, resolved, queued)? {
                     game.mark_mandatory_loop_draw_for(controllers);
                     return Err(GameLoopError::MandatoryLoopDraw);
                 }

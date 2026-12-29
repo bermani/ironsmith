@@ -1977,6 +1977,7 @@ struct RuntimeCacheState {
     // candidate sets until a pass actually updates them.
     sba_candidates: RefCell<Arc<crate::rules::state_based::SbaCandidateCache>>,
     characteristics_cache: CharacteristicsCache,
+    stack_edit_epoch: Cell<u64>,
     work_counters: WorkCounters,
 }
 
@@ -2052,6 +2053,7 @@ impl Clone for RuntimeCacheState {
             replacement_discovery_memo: RefCell::new(self.replacement_discovery_memo.borrow().clone()),
             sba_candidates: RefCell::new(self.sba_candidates.borrow().clone()),
             characteristics_cache: CharacteristicsCache::cloned_from(&self.characteristics_cache),
+            stack_edit_epoch: Cell::new(self.stack_edit_epoch.get()),
             work_counters: WorkCounters::default(),
         }
     }
@@ -2114,6 +2116,7 @@ impl RuntimeCacheState {
             replacement_discovery_memo: RefCell::new(None),
             sba_candidates: RefCell::new(Default::default()),
             characteristics_cache: CharacteristicsCache::default(),
+            stack_edit_epoch: Cell::new(0),
             work_counters: WorkCounters::default(),
         }
     }
@@ -8354,6 +8357,18 @@ impl GameState {
 
     pub(crate) fn mutation_revision_for_fingerprint(&self) -> u64 {
         self.mutation_revision
+    }
+
+    pub(crate) fn stack_edit_epoch(&self) -> u64 {
+        self.runtime_cache.stack_edit_epoch.get()
+    }
+
+    /// Call whenever `game.stack` is modified other than by pushing/popping the top entry.
+    pub(crate) fn mark_stack_entries_edited(&self) {
+        static NEXT_STACK_EDIT_EPOCH: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let next = NEXT_STACK_EDIT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.runtime_cache.stack_edit_epoch.set(next);
     }
 
     pub(crate) fn continuous_context_revision(&self) -> u64 {

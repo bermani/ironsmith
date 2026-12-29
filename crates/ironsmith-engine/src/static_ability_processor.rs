@@ -1082,14 +1082,51 @@ pub(crate) fn validate_mana_scalar_domain(_game: &GameState) -> Result<(), Stati
 pub(crate) type FinalCharacteristics =
     std::collections::HashMap<ObjectId, crate::continuous::CalculatedCharacteristics>;
 
+fn object_may_fail_numeric_range(
+    game: &GameState,
+    object: &crate::object::Object,
+    effects: &[ContinuousEffect],
+) -> bool {
+    if !object.attachments.is_empty()
+        || object.face_down_cast_state.is_some()
+        || !object.temporary_static_ability_grants.is_empty()
+        || object.linked_face_layout == crate::card::LinkedFaceLayout::Split
+        || object.subtypes.contains(&crate::types::Subtype::Room)
+        || object.counters.counts().iter().any(|(kind, &count)| {
+            count != 0
+                && (kind.pt_delta().is_some()
+                    || count > 1_000_000
+                    || matches!(kind, crate::object::CounterType::Named(name) if name.eq_ignore_ascii_case("hone")))
+        })
+        || object.abilities.iter().any(crate::continuous::optional_text_fragments::is_plan_ability)
+    {
+        return true;
+    }
+    let objects = game.objects_map();
+    effects.iter().any(|effect| {
+        effect.modification.layer() == Layer::PowerToughness
+            && !crate::continuous::effect_target_definitely_excludes_object(effect, object, objects)
+    })
+}
+
 fn validate_final_pt_characteristics(game: &GameState, effects: &[ContinuousEffect])
     -> Result<FinalCharacteristics, StaticEffectDiscoveryError>
 {
     // An inert hidden card cannot fail this check (see `is_inert_hidden_card`),
-    // and most of a game's objects are such cards.
-    let ids: Vec<_> = game.non_inert_object_ids(effects).iter().copied().filter(|id|
-        game.object(*id).is_some_and(|object| object.zone != Zone::Battlefield || !game.is_phased_out(*id))
-    ).collect();
+    // and most of a game's objects are such cards. When `effects` is empty,
+    // only objects with P/T or hone counters, attachments, optional text
+    // fragments, or unusual faces can fail `validate_numeric_range()`, and
+    // narrowing skips the full batch via `effect_free_characteristics_batch`.
+    let narrow = effects.is_empty();
+    let ids: Vec<_> = game.non_inert_object_ids(effects).iter().copied().filter(|id| {
+        game.object(*id).is_some_and(|object| {
+            (object.zone != Zone::Battlefield || !game.is_phased_out(*id))
+                && (!narrow || object_may_fail_numeric_range(game, object, effects))
+        })
+    }).collect();
+    if ids.is_empty() {
+        return Ok(FinalCharacteristics::new());
+    }
     let chars = crate::continuous::calculate_characteristics_batch_with_effects(&ids,
         game.objects_map(), effects, &game.battlefield, game.commander_objects(), game);
     for value in chars.values() { value.validate_numeric_range()?; }

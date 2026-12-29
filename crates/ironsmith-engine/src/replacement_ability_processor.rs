@@ -114,6 +114,9 @@ pub(crate) fn generate_replacement_effect_groups(
         let indexes = game.source_indexes().borrow();
         for &id in object_ids.iter() {
             let Some(object) = game.object(id) else { continue };
+            if object.zone == crate::zone::Zone::Battlefield && game.is_phased_out(id) {
+                continue;
+            }
             let reused = view.as_ref().and_then(|view| {
                 if !source_output_is_indexable(object) || game.is_phased_out(id) || !view.covers(object) {
                     return None;

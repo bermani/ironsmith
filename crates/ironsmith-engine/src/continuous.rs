@@ -4837,17 +4837,35 @@ fn calculate_characteristics_layer_batch_internal(
                         continue;
                     };
                     let had_world = chars.supertypes.contains(&Supertype::World);
-                    apply_face_down_layer(object, chars);
-                    if !copy_only { apply_room_no_unlocked_door_layer(object, chars, game); }
-                    update_world_supertype_since(
-                        chars,
-                        had_world,
-                        game.effect_store
-                            .continuous_effects
-                            .get_entry_timestamp(object.id)
-                            .unwrap_or(0),
-                    );
-                    publish_early(idx, chars);
+                    let world_before = chars.world_supertype_since();
+                    let may_touch_copy = object.face_down_cast_state.is_some()
+                        || (!copy_only
+                            && object.zone == Zone::Battlefield
+                            && ((chars.has_copy_overlay
+                                && chars
+                                    .copy_values
+                                    .as_deref()
+                                    .is_some_and(copied_values_are_room))
+                                || game.room_has_no_unlocked_door(object.id)));
+                    if may_touch_copy {
+                        apply_face_down_layer(object, chars);
+                        if !copy_only {
+                            apply_room_no_unlocked_door_layer(object, chars, game);
+                        }
+                    }
+                    if may_touch_copy || had_world {
+                        update_world_supertype_since(
+                            chars,
+                            had_world,
+                            game.effect_store
+                                .continuous_effects
+                                .get_entry_timestamp(object.id)
+                                .unwrap_or(0),
+                        );
+                    }
+                    if may_touch_copy || chars.world_supertype_since() != world_before {
+                        publish_early(idx, chars);
+                    }
                 }
             }
             if layer == Layer::Type {
@@ -4858,8 +4876,14 @@ fn calculate_characteristics_layer_batch_internal(
                     let Some(chars) = chars_by_id.get_mut(&id) else {
                         continue;
                     };
+                    let prev_types = chars.card_types.len();
+                    let prev_supers = chars.supertypes.len();
                     apply_ring_bearer_legendary_rule(object, chars, game);
-                    publish_early(idx, chars);
+                    if chars.card_types.len() != prev_types
+                        || chars.supertypes.len() != prev_supers
+                    {
+                        publish_early(idx, chars);
+                    }
                 }
             }
             if layer == Layer::Ability {
@@ -4871,9 +4895,17 @@ fn calculate_characteristics_layer_batch_internal(
                     ) else {
                         continue;
                     };
+                    let before = *next_counter;
+                    let prev_abilities = chars.abilities.len();
+                    let prev_statics = chars.static_abilities.len();
                     apply_ability_counters_through(object, chars, counters, next_counter, None);
                     prune_ability_gain_prohibitions(chars);
-                    publish_early(idx, chars);
+                    if *next_counter != before
+                        || chars.abilities.len() != prev_abilities
+                        || chars.static_abilities.len() != prev_statics
+                    {
+                        publish_early(idx, chars);
+                    }
                 }
             }
             continue;
@@ -5046,17 +5078,35 @@ fn calculate_characteristics_layer_batch_internal(
                     continue;
                 };
                 let had_world = chars.supertypes.contains(&Supertype::World);
-                apply_face_down_layer(object, chars);
-                if !copy_only { apply_room_no_unlocked_door_layer(object, chars, game); }
-                update_world_supertype_since(
-                    chars,
-                    had_world,
-                    game.effect_store
-                        .continuous_effects
-                        .get_entry_timestamp(object.id)
-                        .unwrap_or(0),
-                );
-                guards[idx].update(chars);
+                let world_before = chars.world_supertype_since();
+                let may_touch_copy = object.face_down_cast_state.is_some()
+                    || (!copy_only
+                        && object.zone == Zone::Battlefield
+                        && ((chars.has_copy_overlay
+                            && chars
+                                .copy_values
+                                .as_deref()
+                                .is_some_and(copied_values_are_room))
+                            || game.room_has_no_unlocked_door(object.id)));
+                if may_touch_copy {
+                    apply_face_down_layer(object, chars);
+                    if !copy_only {
+                        apply_room_no_unlocked_door_layer(object, chars, game);
+                    }
+                }
+                if may_touch_copy || had_world {
+                    update_world_supertype_since(
+                        chars,
+                        had_world,
+                        game.effect_store
+                            .continuous_effects
+                            .get_entry_timestamp(object.id)
+                            .unwrap_or(0),
+                    );
+                }
+                if may_touch_copy || chars.world_supertype_since() != world_before {
+                    guards[idx].update(chars);
+                }
             }
         } else if layer == Layer::Type {
             for (idx, &id) in order.iter().enumerate() {
@@ -5066,8 +5116,14 @@ fn calculate_characteristics_layer_batch_internal(
                 let Some(chars) = chars_by_id.get_mut(&id) else {
                     continue;
                 };
+                let prev_types = chars.card_types.len();
+                let prev_supers = chars.supertypes.len();
                 apply_ring_bearer_legendary_rule(object, chars, game);
-                guards[idx].update(chars);
+                if chars.card_types.len() != prev_types
+                    || chars.supertypes.len() != prev_supers
+                {
+                    guards[idx].update(chars);
+                }
             }
         } else if layer == Layer::Ability {
             for (idx, &id) in order.iter().enumerate() {
@@ -5078,9 +5134,17 @@ fn calculate_characteristics_layer_batch_internal(
                 ) else {
                     continue;
                 };
+                let before = *next_counter;
+                let prev_abilities = chars.abilities.len();
+                let prev_statics = chars.static_abilities.len();
                 apply_ability_counters_through(object, chars, counters, next_counter, None);
                 prune_ability_gain_prohibitions(chars);
-                guards[idx].update(chars);
+                if *next_counter != before
+                    || chars.abilities.len() != prev_abilities
+                    || chars.static_abilities.len() != prev_statics
+                {
+                    guards[idx].update(chars);
+                }
             }
         }
     }
@@ -5286,11 +5350,16 @@ fn calculate_characteristics_layer_batch_internal(
         let Some(chars) = chars_by_id.get_mut(&id) else {
             continue;
         };
+        let mut final_changed = false;
+        let prev_pt = (chars.power, chars.toughness);
+        let prev_abilities = chars.abilities.len();
+        let prev_statics = chars.static_abilities.len();
 
         if let Some((lp, lt, _)) = pending_level_pt.remove(&id) {
             chars.power = Some(lp);
             chars.toughness = Some(lt);
             chars.record_base_pt();
+            final_changed = true;
         }
         if !counters_applied_before_switch.contains(&id) {
             // Only an attachment (hone) can query another frame here.
@@ -5307,16 +5376,31 @@ fn calculate_characteristics_layer_batch_internal(
             );
             if numeric_range_error.is_some() {
                 chars.set_numeric_range_error(numeric_range_error);
+                final_changed = true;
+            }
+            if (chars.power, chars.toughness) != prev_pt {
+                final_changed = true;
             }
         }
         prune_ability_gain_prohibitions(chars);
+        let has_static = chars
+            .abilities
+            .iter()
+            .any(|ability| matches!(ability.kind, AbilityKind::Static(_)));
         // Publish the precondition frame only for an actual static.
-        if chars.abilities.iter().any(|ability| matches!(ability.kind, AbilityKind::Static(_))) {
+        if has_static {
             guards[idx].update(chars);
         }
         refresh_active_static_abilities(chars, game, id);
         clear_type_dependent_numbers(object, chars);
-        if final_frames_observable && idx + 1 < order.len() {
+        if final_frames_observable
+            && (final_changed
+                || has_static
+                || (chars.power, chars.toughness) != prev_pt
+                || chars.abilities.len() != prev_abilities
+                || chars.static_abilities.len() != prev_statics)
+            && idx + 1 < order.len()
+        {
             guards[idx].update(chars);
         }
     }
