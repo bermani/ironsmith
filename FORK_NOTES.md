@@ -1,6 +1,6 @@
 # `bermani/ironsmith:engine-perf` — Fork Notes
 
-**Base commit:** upstream `5a27ee385`  
+**Base commit:** upstream `5a27ee385` (synced with upstream `main` through `b6b7af6e2` via merge commit `839147956`)  
 **Scope:** Engine, core, compiler-grammar, runtime feature forwarding, and Criterion benchmarks (`crates/ironsmith-{core,engine,compiler-grammar,runtime}/`).
 
 ---
@@ -73,9 +73,9 @@ Commit `010a30a15` keeps `effect_free_gate_open` at **`100.0%` (`0` closed, `0` 
 | `cargo check --offline --workspace` (default features) | **PASS** |
 | `cargo check --offline -p ironsmith-engine --benches` | **PASS** |
 | `cargo check --offline -p ironsmith-runtime --features perf-counters` | **PASS** |
-| `cargo test --offline -p ironsmith-verifier-ziffle` | **19/19 PASS** (`42.18s`) |
-| `cargo test --offline -p ironsmith-engine --lib` targeted filters (`continuous::`, `replacement`, `mana`, `mandatory_loop`, `linked_face`, `cow`, `canceling_mana_payment_invokes_on_action_cancelled`, `prep_pool_reject`) | **1,500/1,502 PASS** (2 pre-existing upstream failures noted below) |
+| `cargo test --offline -p ironsmith-verifier-ziffle` | **19/19 PASS** (`41.59s`) |
+| `cargo test --offline -p ironsmith-engine --lib` targeted filters (`continuous::`, `replacement`, `mana`, `mandatory_loop`, `linked_face`, `cow`, `canceling_mana_payment_invokes_on_action_cancelled`, `prep_pool_reject`) | **1,502/1,502 PASS** |
 
 ### Pre-Existing Upstream Issues on `5a27ee385` (Not Modified)
-- `cargo check --workspace --benches` fails in `ironsmith-compiler-runtime` (lib test) because 3 fixture JSON files under `reports/compilation-completion-20261016/` are absent from `5a27ee385`.
-- `effects::continuous::apply_continuous::tests::double_power_uses_negative_power_at_resolution` and `triple_power_uses_negative_power_at_resolution` fail because `ApplyContinuousEffect::new_runtime(EffectTarget::Specific(..))` leaves `definition.target_spec` as `None`, causing unmodified upstream `ResolvedPowerToughness::resolve_modifier` to clamp negative values to `0` (`resolved_power_toughness.rs` has zero diff vs `5a27ee385`).
+- `cargo check --workspace --benches` fails in `ironsmith-compiler-runtime` (lib test) because 3 fixture JSON files under `reports/compilation-completion-20261016/` are absent upstream.
+- *(Note: the two previously failing `double_power`/`triple_power_uses_negative_power_at_resolution` tests were fixed by upstream `b6b7af6e2`.)*
